@@ -3,6 +3,7 @@
 #include "features/session/domain/paired_rental.hpp"
 #include "features/session/domain/session_rating.hpp"
 #include "features/auth/domain/auth_repository.hpp"
+#include <functional>
 #include <vector>
 
 namespace fog {
@@ -34,6 +35,12 @@ public:
     virtual RentalInspection inspectRental(const RentalId&) { throw RepositoryError(RepositoryErrorKind::Unsupported, "Exact rental inspection is unsupported"); }
     virtual PairedPreparation preparePairedReconnect(const RentalId&) { throw RepositoryError(RepositoryErrorKind::Unsupported, "Paired reconnect is unsupported"); }
     virtual void completePairedReconnect(const EntityId&, const std::string&) { throw RepositoryError(RepositoryErrorKind::Unsupported, "Paired reconnect is unsupported"); }
+    // Manual, account-scoped recovery when a paid request returned no exact ID.
+    // Verify the own account is idle, invoke the durable journal clear, then
+    // release in-memory state. No provider mutation or throw after the clear.
+    virtual void resolveUnknownPairedCreate(const AccountId&,const std::function<void()>&) {
+        throw RepositoryError(RepositoryErrorKind::Unsupported,"Manual rental recovery is unsupported");
+    }
     virtual std::vector<Rental> activeSessions(bool shutdown = false) = 0;
     // Command acknowledgement only. Fresh absence is verified separately by SessionGuard.
     virtual bool finishSession(const RentalId& rental) = 0;

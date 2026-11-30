@@ -29,6 +29,7 @@ const char* errorMessage(TransportFailure kind) noexcept {
     case TransportFailure::CookieRejected: return "Invalid FogHub cookies";
     case TransportFailure::Cancelled: return "FogHub request cancelled";
     case TransportFailure::Network: return "FogHub HTTPS request failed";
+    case TransportFailure::NotSubmitted: return "FogHub request failed before dispatch";
     case TransportFailure::ResponseTooLarge: return "FogHub response limit exceeded";
     case TransportFailure::Internal: return "Cannot initialize FogHub HTTPS transport";
     case TransportFailure::Unsupported: return "FogHub transport operation is unsupported";
@@ -187,12 +188,84 @@ int progressCallback(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_of
     return static_cast<std::atomic_bool*>(userdata)->load(std::memory_order_relaxed) ? 1 : 0;
 }
 
-using CookieList = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+using CurlList = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+
+void addHeader(CurlList& headers, const std::string& value) {
+    auto* updated = curl_slist_append(headers.get(), value.c_str());
+    if (!updated) fail(TransportFailure::NotSubmitted);
+    headers.release();
+    headers.reset(updated);
+}
+
+bool allowedGamerPath(std::string_view path, bool post, bool authorized) {
+    if (path.size() > 4096) return false;
+    const auto question = path.find('?');
+    const auto route = path.substr(0, question);
+    if (post) {
+        if (question != std::string_view::npos) return false;
+        if (!authorized) return route == "/gamer/user/login" || route == "/gamer/user/login-2fa";
+        return route == "/gamer/pc/play" || route == "/gamer/session/close" || route == "/gamer/session/review";
+    }
+    static constexpr std::array<std::string_view, 5> publicRoutes = {
+        "/gamer/game", "/gamer/game/view", "/gamer/game/search", "/gamer/pc", "/gamer/pc/view"
+    };
+    static constexpr std::array<std::string_view, 6> accountRoutes = {
+        "/gamer/user/me", "/gamer/pc/play", "/gamer/pc/play-success",
+        "/gamer/session", "/gamer/session/view", "/gamer/session/review"
+    };
+    if (std::find(publicRoutes.begin(), publicRoutes.end(), route) == publicRoutes.end() &&
+        (!authorized || std::find(accountRoutes.begin(), accountRoutes.end(), route) == accountRoutes.end()))
+        return false;
+    if (question == std::string_view::npos) return true;
+    const auto query = path.substr(question + 1);
+    if (query.empty()) return false;
+    static constexpr std::array<std::string_view, 11> queryNames = {
+        "id", "gameId", "resume", "withResume", "status", "page", "per-page",
+        "name", "q", "mode", "expand"
+    };
+    std::set<std::string_view> names;
+    for (std::size_t start = 0; start < query.size();) {
+        const auto next = query.find('&', start);
+        const auto pair = query.substr(start, next == std::string_view::npos ? next : next - start);
+        const auto equals = pair.find('=');
+        if (equals == std::string_view::npos || equals + 1 == pair.size()) return false;
+        const auto name = pair.substr(0, equals);
+        if (std::find(queryNames.begin(), queryNames.end(), name) == queryNames.end() || !names.insert(name).second)
+            return false;
+        for (std::size_t i = equals + 1; i < pair.size(); ++i) {
+            if (unreserved(static_cast<unsigned char>(pair[i]))) continue;
+            if (pair[i] != '%' || i + 2 >= pair.size() || hexValue(pair[i+1]) < 0 || hexValue(pair[i+2]) < 0)
+                return false;
+            const auto value = static_cast<unsigned char>(hexValue(pair[i+1]) * 16 + hexValue(pair[i+2]));
+            if (control(value)) return false;
+            i += 2;
+        }
+        if (next == std::string_view::npos) return true;
+        start = next + 1;
+    }
+    return false;
+}
 
 class CurlWebTransport final : public WebTransport {
 public:
-    CurlWebTransport() : handle_(createHandle(), &curl_easy_cleanup) {
-        check(curl_easy_setopt(handle_.get(), CURLOPT_COOKIEFILE, ""));
+    explicit CurlWebTransport(bool gamerApi = false)
+        : handle_(createHandle(), &curl_easy_cleanup), gamerApi_(gamerApi) {
+        if (!gamerApi_) check(curl_easy_setopt(handle_.get(), CURLOPT_COOKIEFILE, ""));
+    }
+
+    bool usesGamerApi() const noexcept override { return gamerApi_; }
+
+    WebResponse gamerRequest(const std::string& path, const std::string* body, const std::string& token) override {
+        if (!gamerApi_) fail(TransportFailure::Unsupported);
+        if ((!token.empty() && !validGamerToken(token)) || (body && body->size() > maxRequestBytes) ||
+            !allowedGamerPath(path, body != nullptr, !token.empty()))
+            fail(TransportFailure::InvalidRequest);
+        CurlList headers(nullptr, &curl_slist_free_all);
+        addHeader(headers, "Accept: application/json");
+        if (body) addHeader(headers, "Content-Type: application/json");
+        if (!token.empty()) addHeader(headers, "Authorization: Bearer " + token);
+        std::lock_guard<std::mutex> lock(mutex_);
+        return request(path, body, headers.get());
     }
 
     WebResponse get(const std::string& relativePath) override {
@@ -248,9 +321,6 @@ public:
     WebResponse closeRental(const std::string& rental) override {
         if (!numericId(rental)) fail(TransportFailure::InvalidRequest);
         std::lock_guard<std::mutex> lock(mutex_);
-        // Unknown GET-close outcomes are not safe to replay. Auth reset starts a
-        // new scope; the coordinator additionally persists its stop-attempt marker.
-        if (!closeAttempts_.insert(rental).second) fail(TransportFailure::InvalidRequest);
         return request("/session/close?id=" + rental, nullptr);
     }
 
@@ -275,7 +345,6 @@ public:
     void clearCookies() override {
         std::lock_guard<std::mutex> lock(mutex_);
         check(curl_easy_setopt(handle_.get(), CURLOPT_COOKIELIST, "ALL"));
-        closeAttempts_.clear();
     }
 
     void cancel() noexcept override { cancelled_.store(true, std::memory_order_relaxed); }
@@ -292,7 +361,7 @@ private:
     std::vector<std::string> collectCookies() {
         curl_slist* raw = nullptr;
         check(curl_easy_getinfo(handle_.get(), CURLINFO_COOKIELIST, &raw));
-        CookieList list(raw, &curl_slist_free_all);
+        CurlList list(raw, &curl_slist_free_all);
         std::vector<std::string> result;
         std::size_t bytes = 0;
         for (auto* item = raw; item; item = item->next) {
@@ -317,66 +386,82 @@ private:
             check(curl_easy_setopt(handle_.get(), CURLOPT_COOKIELIST, cookie.c_str()));
     }
 
-    WebResponse request(const std::string& path, const std::string* form) {
-        if (cancelled_.load(std::memory_order_relaxed)) fail(TransportFailure::Cancelled);
-        // Rebuild the engine with host-only, secure cookies before every call.
-        replaceCookies(collectCookies());
+    WebResponse request(const std::string& path, const std::string* body, curl_slist* headers = nullptr) {
+        if (gamerApi_ && !headers) fail(TransportFailure::Unsupported);
+        const bool gamerPost = gamerApi_ && body;
+        if (cancelled_.load(std::memory_order_relaxed))
+            fail(gamerPost ? TransportFailure::NotSubmitted : TransportFailure::Cancelled);
+        // Keep cookies confined to the legacy transport.
+        if (!gamerApi_) replaceCookies(collectCookies());
         curl_easy_reset(handle_.get());
+        const auto setOption = [&](CURLoption option, auto value) {
+            if (curl_easy_setopt(handle_.get(), option, value) != CURLE_OK)
+                fail(gamerPost ? TransportFailure::NotSubmitted : TransportFailure::Internal);
+        };
         Transfer transfer;
         const std::string url = "https://foghub.ru" + path;
-        check(curl_easy_setopt(handle_.get(), CURLOPT_URL, url.c_str()));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_COOKIEFILE, ""));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_USERAGENT, constants::common::UserAgent));
+        setOption(CURLOPT_URL, url.c_str());
+        if (!gamerApi_) setOption(CURLOPT_COOKIEFILE, "");
+        setOption(CURLOPT_USERAGENT, constants::common::UserAgent);
 #if LIBCURL_VERSION_NUM >= 0x075500
-        check(curl_easy_setopt(handle_.get(), CURLOPT_PROTOCOLS_STR, "https"));
+        setOption(CURLOPT_PROTOCOLS_STR, "https");
 #else
-        check(curl_easy_setopt(handle_.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTPS));
+        setOption(CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
 #endif
 #ifdef __SWITCH__
-        check(curl_easy_setopt(handle_.get(), CURLOPT_CAINFO, constants::resources::CertificateBundle));
+        setOption(CURLOPT_CAINFO, constants::resources::CertificateBundle);
 #endif
-        check(curl_easy_setopt(handle_.get(), CURLOPT_SSL_VERIFYPEER, 1L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_SSL_VERIFYHOST, 2L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_FOLLOWLOCATION, 0L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_MAXREDIRS, 0L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_CONNECTTIMEOUT_MS, 15000L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_TIMEOUT_MS, 45000L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_NOSIGNAL, 1L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_NOPROGRESS, 0L));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_XFERINFOFUNCTION, &progressCallback));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_XFERINFODATA, &cancelled_));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_WRITEFUNCTION, &bodyCallback));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_WRITEDATA, &transfer));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_HEADERFUNCTION, &headerCallback));
-        check(curl_easy_setopt(handle_.get(), CURLOPT_HEADERDATA, &transfer));
-        if (form) {
-            check(curl_easy_setopt(handle_.get(), CURLOPT_POST, 1L));
-            check(curl_easy_setopt(handle_.get(), CURLOPT_POSTFIELDS, form->data()));
-            check(curl_easy_setopt(handle_.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(form->size())));
-            // libcurl uses application/x-www-form-urlencoded for POSTFIELDS.
-        } else check(curl_easy_setopt(handle_.get(), CURLOPT_HTTPGET, 1L));
+        setOption(CURLOPT_SSL_VERIFYPEER, 1L);
+        setOption(CURLOPT_SSL_VERIFYHOST, 2L);
+        setOption(CURLOPT_FOLLOWLOCATION, 0L);
+        setOption(CURLOPT_MAXREDIRS, 0L);
+        setOption(CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+        setOption(CURLOPT_TIMEOUT_MS, 45000L);
+        setOption(CURLOPT_NOSIGNAL, 1L);
+        setOption(CURLOPT_NOPROGRESS, 0L);
+        setOption(CURLOPT_XFERINFOFUNCTION, &progressCallback);
+        setOption(CURLOPT_XFERINFODATA, &cancelled_);
+        setOption(CURLOPT_WRITEFUNCTION, &bodyCallback);
+        setOption(CURLOPT_WRITEDATA, &transfer);
+        setOption(CURLOPT_HEADERFUNCTION, &headerCallback);
+        setOption(CURLOPT_HEADERDATA, &transfer);
+        if (headers) setOption(CURLOPT_HTTPHEADER, headers);
+        if (body) {
+            if (headers) {
+                // A dropped reused connection can cause libcurl to replay a request.
+                setOption(CURLOPT_FRESH_CONNECT, 1L);
+                setOption(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+            }
+            setOption(CURLOPT_POST, 1L);
+            setOption(CURLOPT_POSTFIELDS, body->data());
+            setOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body->size()));
+        } else setOption(CURLOPT_HTTPGET, 1L);
         const auto result = curl_easy_perform(handle_.get());
         // Remove any foreign-domain cookies before exposing or using the jar.
-        replaceCookies(collectCookies());
+        if (!gamerApi_) replaceCookies(collectCookies());
         if (transfer.tooLarge) fail(TransportFailure::ResponseTooLarge);
         if (transfer.failed) fail(TransportFailure::Internal);
         if (cancelled_.load(std::memory_order_relaxed) || result == CURLE_ABORTED_BY_CALLBACK)
             fail(TransportFailure::Cancelled);
+        if (result == CURLE_COULDNT_RESOLVE_PROXY || result == CURLE_COULDNT_RESOLVE_HOST ||
+            result == CURLE_COULDNT_CONNECT || result == CURLE_SSL_CONNECT_ERROR)
+            fail(TransportFailure::NotSubmitted);
         if (result != CURLE_OK) fail(TransportFailure::Network);
         check(curl_easy_getinfo(handle_.get(), CURLINFO_RESPONSE_CODE, &transfer.response.status));
         return std::move(transfer.response);
     }
 
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle_;
+    const bool gamerApi_;
     std::atomic_bool cancelled_{false};
     std::mutex mutex_;
-    std::set<std::string> closeAttempts_;
 };
 }
 
 TransportError::TransportError(TransportFailure kind) : std::runtime_error(errorMessage(kind)), kind_(kind) {}
 
 std::unique_ptr<WebTransport> makeWebTransport() { return std::make_unique<CurlWebTransport>(); }
+std::unique_ptr<WebTransport> makeGamerTransport() { return std::make_unique<CurlWebTransport>(true); }
 
 namespace detail {
 std::string canonicalReadPath(const std::string& input) {

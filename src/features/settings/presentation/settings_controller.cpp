@@ -1,4 +1,5 @@
 #include "core/constants/storage_paths.hpp"
+#include "features/settings/infrastructure/game_provider_storage.hpp"
 #include "features/settings/presentation/settings_text.hpp"
 #include "features/settings/presentation/rumble_text.hpp"
 #include "features/settings/presentation/controller_text.hpp"
@@ -10,6 +11,50 @@ namespace uiText = ::fog::constants::ui;
 namespace storagePaths = ::fog::constants::storage;
 
 namespace fogplay {
+
+void ApplicationController::toggleGameProvider() {
+    if (rentalSession_.state().pending || vkPlayBlocksLaunch()) {
+        gameProviderSaveStatus_ = uiText::Settings::GameProviderPending;
+        return;
+    }
+    const auto next = selectedProvider_ == fog::ProviderId::Mts ? fog::ProviderId::FogHub : fog::ProviderId::Mts;
+    if (!providerServices(next)) {
+        gameProviderSaveStatus_ = uiText::Settings::GameProviderUnavailable;
+        return;
+    }
+
+    selectedProvider_ = loginProvider_ = next;
+    authSaveFailed_ = activeServices().auth().authenticated() && !activeServices().auth().storageError().empty();
+    search_.clear();
+    genreId_ = 0;
+    genreBarFocused_ = false;
+    selectedGameId_ = {};
+    selectedGameName_.clear();
+    selectedRecentGame_.reset();
+    selectedComputerId_ = {};
+    ownSteam_ = detailsFromAutomatic_ = selectedPlayStation_ = false;
+    history_.clear();
+    sessions_.clear();
+    computers_.clear();
+    detail_ = {};
+    autoComputers_ = {};
+    if (next == fog::ProviderId::FogHub) cancelPlayStation();
+    loadGames();
+    screen_ = Screen::Settings;
+    selection_ = 6;
+
+    gameProviderSaveStatus_ = uiText::Settings::Saving;
+    try {
+        settingsSaves_.submit(fog::settings::Key::GameProvider, [next] {
+            fog::settings::saveGameProvider(storagePaths::path(storagePaths::GameProvider), next);
+        }, [this](bool saved) {
+            gameProviderSaveStatus_ = saved ? "" : uiText::Settings::GameProviderSaveFailed;
+        });
+    } catch (...) {
+        gameProviderSaveStatus_ = uiText::Settings::GameProviderSaveFailed;
+    }
+    if (!activeServices().auth().authenticated()) startProviderRestore();
+}
 
 void ApplicationController::inputControllerSettings(u64 keys) {
     if (keys & HidNpadButton_B) { screen_ = Screen::Settings; selection_ = 1; return; }

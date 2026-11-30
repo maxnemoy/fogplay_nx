@@ -31,12 +31,21 @@ extern "C" {
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace fog {
+const char* artworkCertificateBundle(const std::string& url) noexcept {
+    // VK serves the same cross-signed HARICA chain as its OAuth endpoints.
+    // Use their existing root subset for native SSL's chain verification.
+    if (validArtworkUrl(url) && url.compare(0, 18, "https://vkplay.ru/") == 0)
+        return constants::resources::VkPlayOAuthCertificateBundle;
+    return constants::resources::CertificateBundle;
+}
+
 namespace {
 constexpr std::size_t maxTextures = 32;
 constexpr std::size_t maxPending = 32;
@@ -270,11 +279,25 @@ int imageProgress(void* data, curl_off_t total, curl_off_t, curl_off_t, curl_off
     return static_cast<const std::atomic_bool*>(data)->load(std::memory_order_relaxed) ||
         total > static_cast<curl_off_t>(maxArtworkBytes) ? 1 : 0;
 }
-void checkCurl(CURLcode result) {
+// Reasons are local bounded categories. Exception text and SDL/curl error strings
+// never enter diagnostics.
+struct DownloadObservation { unsigned curl = 0; long http = 0; };
+struct DecodeFailure : std::runtime_error {
+    unsigned reason;
+    DecodeFailure(const char* message, unsigned value) : std::runtime_error(message), reason(value) {}
+};
+std::size_t artworkSource(const std::string& url) {
+    if (url.compare(0, 18, "https://vkplay.ru/") == 0) return 3;
+    if (url.compare(0, 23, "https://fogplay.mts.ru/") == 0) return 1;
+    if (url.compare(0, 15, "https://shared.") == 0) return 2;
+    return 0;
+}
+void checkCurl(CURLcode result, DownloadObservation& observation) {
+    observation.curl = static_cast<unsigned>(result);
     if (result != CURLE_OK) throw std::runtime_error(fog::constants::error::Catalog::ArtworkHTTPSRequestFailed);
 }
 std::vector<std::uint8_t> downloadArtwork(const std::string& requested,
-                                        const std::atomic_bool& cancelled) {
+                                        const std::atomic_bool& cancelled, DownloadObservation& observation) {
     // One budget for the complete chain: redirect hops must not multiply the
     // timeout and keep visible cards from reaching the next artwork candidate.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -288,35 +311,36 @@ std::vector<std::uint8_t> downloadArtwork(const std::string& requested,
         std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), &curl_easy_cleanup);
         if (!handle) throw std::runtime_error(fog::constants::error::Catalog::CannotInitializeArtworkHTTPSRequest);
         DownloadBuffer buffer{{}, &cancelled};
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_URL, url.c_str()));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_USERAGENT, fog::constants::common::UserAgent));
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_URL, url.c_str()), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_USERAGENT, fog::constants::common::UserAgent), observation);
 #if LIBCURL_VERSION_NUM >= 0x075500
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "https"));
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "https"), observation);
 #else
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTPS));
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTPS), observation);
 #endif
 #ifdef __SWITCH__
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_CAINFO, fog::constants::resources::CertificateBundle));
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_CAINFO, artworkCertificateBundle(url)), observation);
 #endif
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_SSL_VERIFYPEER, 1L));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_SSL_VERIFYHOST, 2L));
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_SSL_VERIFYPEER, 1L), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_SSL_VERIFYHOST, 2L), observation);
         // Never let curl follow an unvalidated Location (even for HTTPS).
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_FOLLOWLOCATION, 0L));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_CONNECTTIMEOUT_MS, std::min(4000L, remaining)));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT_MS, remaining));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(maxArtworkBytes)));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_NOPROGRESS, 0L));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_XFERINFOFUNCTION, &imageProgress));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_XFERINFODATA, &cancelled));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, &writeImage));
-        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &buffer));
-        checkCurl(curl_easy_perform(handle.get()));
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_FOLLOWLOCATION, 0L), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_CONNECTTIMEOUT_MS, std::min(4000L, remaining)), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT_MS, remaining), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(maxArtworkBytes)), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_NOPROGRESS, 0L), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_XFERINFOFUNCTION, &imageProgress), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_XFERINFODATA, &cancelled), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, &writeImage), observation);
+        checkCurl(curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &buffer), observation);
+        checkCurl(curl_easy_perform(handle.get()), observation);
         long status = 0;
-        checkCurl(curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status));
+        checkCurl(curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status), observation);
+        observation.http = status;
         if (status >= 300 && status < 400) {
             char* location = nullptr;
-            checkCurl(curl_easy_getinfo(handle.get(), CURLINFO_REDIRECT_URL, &location));
+            checkCurl(curl_easy_getinfo(handle.get(), CURLINFO_REDIRECT_URL, &location), observation);
             if (!location || redirect == 3) throw std::runtime_error(fog::constants::error::Catalog::ArtworkRedirectRejected);
             url = location;
             continue;
@@ -333,7 +357,7 @@ namespace {
 void validateDimensions(int width, int height) {
     if (width < 1 || height < 1 || width > 2048 || height > 2048 ||
         static_cast<std::size_t>(width) * static_cast<std::size_t>(height) > maxArtworkPixels)
-        throw std::runtime_error(fog::constants::error::Catalog::InvalidArtworkDimensions);
+        throw DecodeFailure(fog::constants::error::Catalog::InvalidArtworkDimensions, 2);
 }
 std::uint32_t bigEndian32(const std::uint8_t* data) {
     return (std::uint32_t(data[0]) << 24) | (std::uint32_t(data[1]) << 16) |
@@ -360,22 +384,22 @@ std::pair<int, int> jpegDimensions(const std::vector<std::uint8_t>& bytes) {
         }
         offset += length;
     }
-    throw std::runtime_error(fog::constants::error::Catalog::InvalidJPEGArtworkHeader);
+    throw DecodeFailure(fog::constants::error::Catalog::InvalidJPEGArtworkHeader, 4);
 }
 }
 ArtworkPixels decodeArtwork(const std::vector<std::uint8_t>& bytes) {
-    if (bytes.empty() || bytes.size() > maxArtworkBytes) throw std::runtime_error(fog::constants::error::Catalog::InvalidArtworkSize);
+    if (bytes.empty() || bytes.size() > maxArtworkBytes) throw DecodeFailure(fog::constants::error::Catalog::InvalidArtworkSize, 1);
     const bool webp = bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
         std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
     if (webp) {
         WebPBitstreamFeatures info{};
         if (WebPGetFeatures(bytes.data(), bytes.size(), &info) != VP8_STATUS_OK || info.has_animation)
-            throw std::runtime_error(fog::constants::error::Catalog::InvalidWebPArtwork);
+            throw DecodeFailure(fog::constants::error::Catalog::InvalidWebPArtwork, 3);
         validateDimensions(info.width, info.height);
         ArtworkPixels pixels{info.width, info.height, {}};
         pixels.rgba.resize(static_cast<std::size_t>(info.width) * static_cast<std::size_t>(info.height) * 4);
         if (!WebPDecodeRGBAInto(bytes.data(), bytes.size(), pixels.rgba.data(), pixels.rgba.size(), info.width * 4))
-            throw std::runtime_error(fog::constants::error::Catalog::ArtworkDecodeFailed);
+            throw DecodeFailure(fog::constants::error::Catalog::ArtworkDecodeFailed, 8);
         return pixels;
     }
     constexpr std::uint8_t pngSignature[] = {137,80,78,71,13,10,26,10};
@@ -384,24 +408,24 @@ ArtworkPixels decodeArtwork(const std::vector<std::uint8_t>& bytes) {
     if (bytes.size() >= 33 && std::memcmp(bytes.data(), pngSignature, sizeof(pngSignature)) == 0 &&
         bigEndian32(bytes.data() + 8) == 13 && std::memcmp(bytes.data() + 12, "IHDR", 4) == 0) {
         const auto w = bigEndian32(bytes.data() + 16), h = bigEndian32(bytes.data() + 20);
-        if (w > 2048 || h > 2048) throw std::runtime_error(fog::constants::error::Catalog::InvalidPNGArtworkDimensions);
+        if (w > 2048 || h > 2048) throw DecodeFailure(fog::constants::error::Catalog::InvalidPNGArtworkDimensions, 5);
         width = static_cast<int>(w); height = static_cast<int>(h); format = "PNG";
         validateDimensions(width, height);
     } else if (bytes.size() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8) {
         const auto dimensions = jpegDimensions(bytes);
         width = dimensions.first; height = dimensions.second; format = "JPG";
-    } else throw std::runtime_error(fog::constants::error::Catalog::UnsupportedArtworkFormat);
+    } else throw DecodeFailure(fog::constants::error::Catalog::UnsupportedArtworkFormat, 6);
     // Explicit loaders prevent SDL_image from attempting unrelated formats such as SVG.
     auto* input = SDL_RWFromConstMem(bytes.data(), static_cast<int>(bytes.size()));
-    if (!input) throw std::runtime_error(fog::constants::error::Catalog::ArtworkMemoryStreamFailed);
+    if (!input) throw DecodeFailure(fog::constants::error::Catalog::ArtworkMemoryStreamFailed, 7);
     std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)> decoded(
         format[0] == 'P' ? IMG_LoadPNG_RW(input) : IMG_LoadJPG_RW(input), &SDL_FreeSurface);
     SDL_RWclose(input);
     if (!decoded || decoded->w != width || decoded->h != height)
-        throw std::runtime_error(fog::constants::error::Catalog::ArtworkDecodeFailed);
+        throw DecodeFailure(fog::constants::error::Catalog::ArtworkDecodeFailed, 8);
     std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)> rgba(
         SDL_ConvertSurfaceFormat(decoded.get(), SDL_PIXELFORMAT_RGBA32, 0), &SDL_FreeSurface);
-    if (!rgba) throw std::runtime_error(fog::constants::error::Catalog::ArtworkPixelConversionFailed);
+    if (!rgba) throw DecodeFailure(fog::constants::error::Catalog::ArtworkPixelConversionFailed, 9);
     ArtworkPixels pixels{width, height, {}};
     pixels.rgba.resize(static_cast<std::size_t>(width) * height * 4);
     for (int row = 0; row < height; ++row)
@@ -425,23 +449,35 @@ struct ArtworkCache::Impl {
     struct Ready { std::string url; ArtworkPixels pixels; };
     std::deque<Ready> ready;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> failed;
-    struct Texture { SDL_Texture* value; std::uint64_t used; };
+    struct Texture { SDL_Texture* value; std::uint64_t used; bool hitReported = false; };
     std::unordered_map<std::string, Texture> textures;
+    struct Counters {
+        std::uint64_t empty = 0, rejected = 0, queued = 0, downloads = 0, diskHits = 0;
+        std::uint64_t cacheHits = 0, loaded = 0, downloadErrors = 0, decodeErrors = 0, uploadErrors = 0;
+        std::uint64_t capacityBlocked = 0, bytes = 0;
+        unsigned curl = 0, errorCurl = 0, decodeReason = 0, uploadReason = 0;
+        long http = 0, errorHttp = 0;
+        int width = 0, height = 0;
+    };
+    std::array<Counters, 4> counters{};
+    std::uint64_t revision = 1, reportedRevision = 0;
+    std::chrono::steady_clock::time_point reportedAt = std::chrono::steady_clock::now();
+    int imageLoaders = 0;
     std::uint64_t clock = 0;
     std::thread worker;
     ArtworkDisk disk;
     explicit Impl(Downloader supplied, ArtworkDiskOptions options)
-        : download(supplied ? std::move(supplied) : downloadArtwork), disk(std::move(options), cancelled) {
+        : download(std::move(supplied)), disk(std::move(options), cancelled) {
         // SDL_image's optional loaders initialize once on the UI thread, before the
         // worker can decode and concurrently with no UI asset initialization.
         // Retain the process-wide reference: UI branding uses these loaders too.
-        static const int imageLoaders = IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG);
-        (void)imageLoaders;
+        static const int initializedLoaders = IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG);
+        imageLoaders = initializedLoaders;
         worker = std::thread([this] { run(); });
     }
     void failedRequest(const std::string& url) noexcept {
         std::lock_guard<std::mutex> lock(mutex);
-        pending.erase(url);
+        pending.erase(url); ++revision;
         try {
             if (failed.size() >= maxFailures) {
                 const auto oldest = std::min_element(failed.begin(), failed.end(),
@@ -465,32 +501,63 @@ struct ArtworkCache::Impl {
                 url = std::move(queue.front());
                 queue.pop_front();
             }
+            unsigned stage = 1;
+            unsigned decodeReason = 10;
+            DownloadObservation observation;
             try {
                 auto bytes = disk.read(url);
                 ArtworkPixels pixels;
                 bool hit = false;
                 if (!bytes.empty()) {
                     try { pixels = decodeArtwork(bytes); hit = true; }
+                    catch (const DecodeFailure& error) {
+                        { std::lock_guard<std::mutex> lock(mutex);
+                          auto& stats = counters[artworkSource(url)];
+                          ++stats.decodeErrors; stats.decodeReason = error.reason; ++revision; }
+                        disk.discard(url);
+                    }
                     catch (...) { disk.discard(url); }
                 }
                 if (cancelled.load(std::memory_order_relaxed)) return;
                 if (workCancelled.load()) throw std::runtime_error("artwork paused");
-                if (hit) disk.touch(url);
+                if (hit) {
+                    disk.touch(url);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++counters[artworkSource(url)].diskHits; ++revision;
+                }
                 else {
-                    bytes = download(url, workCancelled);
+                    bytes = download ? download(url, workCancelled) : downloadArtwork(url, workCancelled, observation);
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        auto& stats = counters[artworkSource(url)];
+                        ++stats.downloads; stats.bytes = bytes.size();
+                        stats.curl = observation.curl; stats.http = observation.http; ++revision;
+                    }
                     if (cancelled.load(std::memory_order_relaxed)) return;
                     if (workCancelled.load()) throw std::runtime_error("artwork paused");
-                    pixels = decodeArtwork(bytes);
+                    stage = 2;
+                    try { pixels = decodeArtwork(bytes); }
+                    catch (const DecodeFailure& error) { decodeReason = error.reason; throw; }
                     if (workCancelled.load()) throw std::runtime_error("artwork paused");
                     disk.write(url, bytes);
                 }
                 std::lock_guard<std::mutex> lock(mutex);
-                if (!cancelled.load(std::memory_order_relaxed)) ready.push_back({url, std::move(pixels)});
+                if (!cancelled.load(std::memory_order_relaxed)) {
+                    ready.push_back({url, std::move(pixels)}); ++revision;
+                }
             } catch (...) {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (cancelled.load()) return;
-                    if (workCancelled.load()) { queue.push_front(std::move(url)); continue; }
+                    if (workCancelled.load()) { queue.push_front(std::move(url)); ++revision; continue; }
+                    auto& stats = counters[artworkSource(url)];
+                    if (stage == 2) { ++stats.decodeErrors; stats.decodeReason = decodeReason; }
+                    else {
+                        ++stats.downloadErrors;
+                        stats.curl = stats.errorCurl = observation.curl;
+                        stats.http = stats.errorHttp = observation.http;
+                    }
+                    ++revision;
                 }
                 failedRequest(url);
             }
@@ -501,7 +568,14 @@ ArtworkCache::ArtworkCache(Downloader downloader, ArtworkDiskOptions disk)
     : impl_(std::make_unique<Impl>(std::move(downloader), std::move(disk))) {}
 ArtworkCache::~ArtworkCache() { stop(); }
 bool ArtworkCache::request(const std::string& url) {
-    if (!validArtworkUrl(url) || impl_->cancelled.load(std::memory_order_relaxed)) return false;
+    if (impl_->cancelled.load(std::memory_order_relaxed)) return false;
+    if (!validArtworkUrl(url)) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        auto& stats = impl_->counters[artworkSource(url)];
+        if (url.empty()) ++stats.empty; else ++stats.rejected;
+        ++impl_->revision;
+        return false;
+    }
     if (auto found = impl_->textures.find(url); found != impl_->textures.end()) {
         found->second.used = ++impl_->clock;
         return true;
@@ -512,10 +586,14 @@ bool ArtworkCache::request(const std::string& url) {
         impl_->failed.erase(failed);
     }
     if (impl_->pending.count(url)) return true;
-    if (impl_->pending.size() >= maxPending) return false;
+    if (impl_->pending.size() >= maxPending) {
+        ++impl_->counters[artworkSource(url)].capacityBlocked; ++impl_->revision;
+        return false;
+    }
     impl_->pending.insert(url);
     try { impl_->queue.push_back(url); }
     catch (...) { impl_->pending.erase(url); throw; }
+    ++impl_->counters[artworkSource(url)].queued; ++impl_->revision;
     impl_->wake.notify_one();
     return true;
 }
@@ -554,15 +632,25 @@ void ArtworkCache::update(SDL_Renderer* renderer) {
         if (impl_->paused || impl_->ready.empty()) return;
         item = std::move(impl_->ready.front());
         impl_->ready.pop_front();
-        impl_->pending.erase(item.url);
+        impl_->pending.erase(item.url); ++impl_->revision;
     }
     impl_->wake.notify_one();
     auto* surface = SDL_CreateRGBSurfaceWithFormatFrom(item.pixels.rgba.data(), item.pixels.width,
         item.pixels.height, 32, item.pixels.width * 4, SDL_PIXELFORMAT_RGBA32);
-    if (!surface) { impl_->failedRequest(item.url); return; }
+    if (!surface) {
+        { std::lock_guard<std::mutex> lock(impl_->mutex);
+          auto& stats = impl_->counters[artworkSource(item.url)];
+          ++stats.uploadErrors; stats.uploadReason = 1; ++impl_->revision; }
+        impl_->failedRequest(item.url); return;
+    }
     auto* texture = SDL_CreateTextureFromSurface(renderer, surface);
     SDL_FreeSurface(surface);
-    if (!texture) { impl_->failedRequest(item.url); return; }
+    if (!texture) {
+        { std::lock_guard<std::mutex> lock(impl_->mutex);
+          auto& stats = impl_->counters[artworkSource(item.url)];
+          ++stats.uploadErrors; stats.uploadReason = 2; ++impl_->revision; }
+        impl_->failedRequest(item.url); return;
+    }
     if (impl_->textures.size() >= maxTextures) {
         const auto oldest = std::min_element(impl_->textures.begin(), impl_->textures.end(),
             [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
@@ -571,16 +659,51 @@ void ArtworkCache::update(SDL_Renderer* renderer) {
     }
     try { impl_->textures.emplace(item.url, Impl::Texture{texture, ++impl_->clock}); }
     catch (...) { SDL_DestroyTexture(texture); throw; }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto& stats = impl_->counters[artworkSource(item.url)];
+    ++stats.loaded; stats.width = item.pixels.width; stats.height = item.pixels.height; ++impl_->revision;
 }
 SDL_Texture* ArtworkCache::get(const std::string& url) {
     const auto found = impl_->textures.find(url);
     if (found == impl_->textures.end()) return nullptr;
     found->second.used = ++impl_->clock;
+    if (!found->second.hitReported) {
+        found->second.hitReported = true;
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        ++impl_->counters[artworkSource(url)].cacheHits; ++impl_->revision;
+    }
     return found->second.value;
+}
+bool ArtworkCache::pollDiagnostic(std::string& event, bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->reportedRevision == impl_->revision ||
+        (!force && now - impl_->reportedAt < std::chrono::seconds(5))) return false;
+    std::ostringstream text;
+    text << "Artwork loaders=" << impl_->imageLoaders << " paused=" << impl_->paused
+         << " queued=" << impl_->queue.size() << " pending=" << impl_->pending.size()
+         << " ready=" << impl_->ready.size() << " failed=" << impl_->failed.size();
+    // source 0 unknown (including empty), 1 MTS, 2 Steam, 3 VK.
+    for (std::size_t source = 0; source < impl_->counters.size(); ++source) {
+        const auto& stats = impl_->counters[source];
+        text << " [source=" << source << " empty=" << stats.empty << " rejected=" << stats.rejected
+             << " enqueued=" << stats.queued << " downloaded=" << stats.downloads
+             << " diskHit=" << stats.diskHits << " cacheHit=" << stats.cacheHits << " loaded=" << stats.loaded
+             << " downloadError=" << stats.downloadErrors << " curl=" << stats.curl << " http=" << stats.http
+             << " errorCurl=" << stats.errorCurl << " errorHttp=" << stats.errorHttp
+             << " decodeError=" << stats.decodeErrors << " decodeReason=" << stats.decodeReason
+             << " uploadError=" << stats.uploadErrors << " uploadReason=" << stats.uploadReason
+             << " capacity=" << stats.capacityBlocked << " bytes=" << stats.bytes
+             << " width=" << stats.width << " height=" << stats.height << ']';
+    }
+    event = text.str();
+    impl_->reportedRevision = impl_->revision; impl_->reportedAt = now;
+    return true;
 }
 void ArtworkCache::setPaused(bool paused) noexcept {
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->paused != paused) ++impl_->revision;
         impl_->paused = paused;
         if (paused) impl_->workCancelled = true;
     }

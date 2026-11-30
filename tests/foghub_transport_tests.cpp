@@ -17,6 +17,7 @@ struct RequestCapture {
     std::string method;
     const char* form = nullptr;
     curl_off_t formSize = 0;
+    std::vector<std::string> headers;
     std::map<CURLoption, long> options;
     curl_write_callback bodyCallback = nullptr;
     curl_write_callback headerCallback = nullptr;
@@ -30,6 +31,7 @@ std::string responseBody;
 std::vector<std::string> responseCookies;
 CURLcode responseCode = CURLE_OK;
 long responseStatus = 200;
+CURLoption failedSetupOption = CURLOPT_LASTENTRY;
 std::size_t performed = 0;
 }
 
@@ -38,6 +40,7 @@ extern "C" CURLcode __real_curl_easy_setopt(CURL*, CURLoption, ...);
 extern "C" CURLcode __real_curl_easy_getinfo(CURL*, CURLINFO, ...);
 
 extern "C" CURLcode __wrap_curl_easy_setopt(CURL* handle, CURLoption option, ...) {
+    if (option == failedSetupOption) return CURLE_BAD_FUNCTION_ARGUMENT;
     va_list arguments;
     va_start(arguments, option);
     CURLcode result = CURLE_UNKNOWN_OPTION;
@@ -54,6 +57,10 @@ extern "C" CURLcode __wrap_curl_easy_setopt(CURL* handle, CURLoption option, ...
         if (option == CURLOPT_WRITEDATA) request.bodyData = data;
         if (option == CURLOPT_HEADERDATA) request.headerData = data;
         result = __real_curl_easy_setopt(handle, option, data);
+    } else if (option == CURLOPT_HTTPHEADER) {
+        auto* headers = va_arg(arguments, curl_slist*);
+        for (auto* header = headers; header; header = header->next) request.headers.emplace_back(header->data);
+        result = __real_curl_easy_setopt(handle, option, headers);
     } else if (option == CURLOPT_POSTFIELDSIZE_LARGE) {
         const auto size = va_arg(arguments, curl_off_t);
         request.formSize = size;
@@ -241,7 +248,7 @@ void requestExecution() {
     assert(transport->cookies() == std::vector<std::string>{"#HttpOnly_foghub.ru\tFALSE\t/\tTRUE\t0\tPHPSESSID\tsecret"});
     responseCookies.clear();
     responseCode = CURLE_COULDNT_RESOLVE_HOST;
-    expectFailure(TransportFailure::Network, [&] { transport->get("/user/info"); });
+    expectFailure(TransportFailure::NotSubmitted, [&] { transport->get("/user/info"); });
     responseCode = CURLE_OK;
     responseBody.assign(8 * 1024 * 1024 + 1, 'x');
     expectFailure(TransportFailure::ResponseTooLarge, [&] { transport->get("/game/list"); });
@@ -254,10 +261,51 @@ void requestExecution() {
     responseCode = CURLE_OK;
 }
 
+void gamerRequestExecution() {
+    auto transport = makeGamerTransport();
+    assert(transport->usesGamerApi());
+    responseHeaders = "Content-Type: application/json; charset=utf-8\r\n";
+    responseStatus = 200;
+    responseBody = "{}";
+    const auto before = performed;
+    transport->gamerRequest("/gamer/game?name=C%2B%2B&page=1", nullptr, "");
+    assert(request.url == "https://foghub.ru/gamer/game?name=C%2B%2B&page=1");
+    assert(request.method == "GET" && request.headers == std::vector<std::string>{"Accept: application/json"});
+    std::string json = "{\"id\":42}";
+    transport->gamerRequest("/gamer/session/close", &json, "Bearer.fixture-token");
+    assert(request.url == "https://foghub.ru/gamer/session/close" && request.method == "POST");
+    assert(capturedForm == json && request.options.at(CURLOPT_FRESH_CONNECT) == 1L);
+    assert(request.headers == (std::vector<std::string>{"Accept: application/json", "Content-Type: application/json",
+        "Authorization: Bearer Bearer.fixture-token"}));
+    transport->gamerRequest("/gamer/user/me", nullptr, "fixture-token");
+    assert(request.method == "GET" && capturedForm.empty());
+    assert(request.headers == (std::vector<std::string>{"Accept: application/json", "Authorization: Bearer fixture-token"}));
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("/gamer/session/close", nullptr, "secret"); });
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("/gamer/session/close", &json, ""); });
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("/gamer/user/me", nullptr, ""); });
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("/gamer/pc?name=%0Dsecret", nullptr, ""); });
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("/gamer/pc?_method=POST", nullptr, ""); });
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("/gamer/user/me", nullptr, "secret\r\n"); });
+    expectFailure(TransportFailure::InvalidRequest, [&] { transport->gamerRequest("//evil.invalid/gamer/user/me", nullptr, "secret"); });
+    assert(performed == before + 3);
+    failedSetupOption = CURLOPT_POSTFIELDS;
+    expectFailure(TransportFailure::NotSubmitted, [&] { transport->gamerRequest("/gamer/session/close", &json, "secret"); });
+    assert(performed == before + 3);
+    failedSetupOption = CURLOPT_LASTENTRY;
+    responseHeaders = "Location: https://evil.invalid/secret\r\n";
+    responseStatus = 302;
+    assert(transport->gamerRequest("/gamer/pc/play", &json, "secret").status == 302);
+    assert(performed == before + 4);
+    transport->cancel();
+    expectFailure(TransportFailure::NotSubmitted, [&] { transport->gamerRequest("/gamer/session/close", &json, "secret"); });
+    assert(performed == before + 4);
+}
+
 int main() {
     paths();
     cookieValidation();
     cookieEngine();
     requestExecution();
+    gamerRequestExecution();
     std::cout << "FogHub transport offline tests passed\n";
 }

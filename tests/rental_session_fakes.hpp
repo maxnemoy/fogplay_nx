@@ -70,7 +70,7 @@ struct Repo final : fog::RentalRepository {
     bool unknownCreate = false, finishAcknowledged = true, finishTerminal = true, activeFailure = false, inspectionFailure = false;
     bool pairedTerminal = false, noHash = false;
     std::function<void()> createAction;
-    std::function<void()> finishAction, pollAction;
+    std::function<void()> finishAction, pollAction, inspectAction;
     explicit Repo(fog::ProviderId value, Disk& storage)
         : provider(value), disk(storage), identity{id(value,"account"),fog::AuthState::Authenticated,1} {}
     fog::AuthData auth() const override { return identity; }
@@ -83,6 +83,10 @@ struct Repo final : fog::RentalRepository {
         if (finishAction) finishAction();
         if (finishTerminal) { active.clear(); pairedTerminal = true; }
         return finishAcknowledged;
+    }
+    void resolveUnknownPairedCreate(const fog::AccountId& account,const std::function<void()>& clear) override {
+        if (account != identity.account || !active.empty()) throw std::runtime_error("unverified account");
+        clear();
     }
     fog::CreationReceipt createOrder(const fog::StartRentalRequest&) override {
         ++creates; assert(disk.checkout.pending);
@@ -108,6 +112,7 @@ struct Repo final : fog::RentalRepository {
     }
     fog::RentalInspection inspectRental(const fog::RentalId& rental) override {
         ++inspections;
+        if (inspectAction) inspectAction();
         if (inspectionFailure) throw fog::RepositoryError(fog::RepositoryErrorKind::NetworkFailure,"synthetic inspection outage");
         return {rental,identity.account,id(provider,"computer"),
             pairedTerminal ? fog::RentalInspectionState::Terminal : fog::RentalInspectionState::Ready,

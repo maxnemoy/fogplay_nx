@@ -79,6 +79,7 @@ public:
     WorkerVideoLoad workerVideoLoad() const;
     void video(const std::byte* data, std::size_t size,
         std::uint64_t firstPacketMs = 0, std::uint64_t enqueueMs = 0);
+    void video(const ::stream::Packet& packet);
     // Recreate video resources, retaining the last texture, counters and audio.
     // With workers this schedules a command without waiting for codec work.
     // Following packets are ignored until an IDR with matching VPS (HEVC), SPS and PPS arrives.
@@ -133,6 +134,8 @@ public:
     // redraws; local receive-to-SDL-return age is not display scanout latency.
     std::string latencyDiagnostics() const;
 private:
+    void feedVideo(const std::byte* data, std::size_t size, std::uint64_t firstPacketMs,
+        std::uint64_t enqueueMs, const ::stream::Packet* source);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

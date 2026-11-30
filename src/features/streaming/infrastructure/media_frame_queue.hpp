@@ -22,6 +22,7 @@ public:
         std::shared_ptr<MediaCpuBufferPool> pool;
         MediaPixelFormat format = MediaPixelFormat::Iyuv;
         int width = 0, height = 0;
+        int colorspace = 0, colorRange = 0;
         Clock::time_point due{};
         Clock::time_point readyAt{};
         VideoFrameOrigin origin;
@@ -35,6 +36,7 @@ public:
             if (pool) pool->recycle(pixels);
             pixels = std::move(other.pixels); pool = std::move(other.pool);
             format = other.format; width = other.width; height = other.height;
+            colorspace = other.colorspace; colorRange = other.colorRange;
             due = other.due; readyAt = other.readyAt; origin = other.origin;
             transportGeneration = other.transportGeneration;
             return *this;

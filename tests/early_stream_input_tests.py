@@ -102,6 +102,7 @@ struct ApplicationController {
     std::chrono::steady_clock::time_point lastVideo_=std::chrono::steady_clock::now();
     void dispatchPlayStationInput(bool allowed) { nativeAllowed=allowed; }
     void sendStreamInput(PadState& pad,u64 held,bool overlayHandled);
+    void sendStreamInput(PadState& pad,u64 held,bool overlayHandled,const fog::stream::Player::Snapshot& playback);
     bool sendRemote(const fog::remote::Input& command);
     void retryKeyReleases() noexcept;
     struct PlayerView {
@@ -123,6 +124,11 @@ struct ApplicationController {
 };
 '''
 harness += method
+harness += r'''
+void ApplicationController::sendStreamInput(PadState& pad,u64 held,bool overlayHandled) {
+    sendStreamInput(pad,held,overlayHandled,player_.snapshot());
+}
+'''
 harness += remote_methods
 harness += r'''
 int main() {

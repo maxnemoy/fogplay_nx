@@ -15,6 +15,31 @@ void ApplicationController::moveGrid(u64 keys, std::size_t count, std::size_t co
     if ((keys & (HidNpadButton_Down | HidNpadButton_StickLDown)) && selection_ + columns < count) selection_ += columns;
 }
 
+void ApplicationController::inputProfile(u64 keys) {
+    if (keys & HidNpadButton_B) {
+        if (rentalSession_.state().pending) screen_ = Screen::Recovery;
+        else { screen_ = Screen::Games; selection_ = catalog_.selected(); status_.clear(); }
+        return;
+    }
+    if (!providerServices(loginProvider_)) return;
+    if (keys & HidNpadButton_A) refreshProfile();
+    else if (keys & HidNpadButton_X) {
+        if (!rentalSession_.state().pending) {
+            clearPrivateProviderData(loginProvider_);
+            start(Task::ProviderForget,[this] { loginAuth().forget(); return std::monostate{}; });
+        } else if (rentalSession_.paused()) {
+            loginReturn_ = Screen::Profile;
+            screen_ = Screen::Consent;
+            status_.clear();
+        }
+    } else if (keys & HidNpadButton_R) {
+        if (rentalSession_.state().pending) retrySessionRecovery();
+        else if (loginProvider_ == fog::ProviderId::FogHub) openSessionRating();
+        else loadSessions();
+    }
+    return;
+}
+
 void ApplicationController::input(u64 keys) {
     if (screen_ == Screen::Streaming) return;
     if (screen_ == Screen::SessionRating) { inputSessionRating(keys); return; }
@@ -24,34 +49,25 @@ void ApplicationController::input(u64 keys) {
         return;
     }
     if (screen_ == Screen::ManualResolution) {
-        if (keys & HidNpadButton_A) startRental(fog::RentalSessionCoordinator::ManualResolution{});
-        else if (keys & HidNpadButton_B) { screen_ = rentalSession_.paused() ? Screen::Recovery : Screen::Checkout; }
+        if (keys & HidNpadButton_B) screen_ = rentalSession_.paused() ? Screen::Recovery : Screen::Checkout;
+        else if (rentalSession_.state().pairedManualResolution && !pairedServices_->auth().authenticated()) {
+            if (keys & (HidNpadButton_A | HidNpadButton_Y)) openProfile();
+        } else if ((keys & HidNpadButton_A) && canManuallyResolveRental()) {
+            startRental(fog::RentalSessionCoordinator::ManualResolution{});
+        }
         return;
     }
-    if (screen_ == Screen::Profile) {
-        if (keys & (HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_StickLUp | HidNpadButton_StickLDown)) selection_ = selection_ ? 0 : 1;
-        loginProvider_ = selection_ ? fog::ProviderId::FogHub : fog::ProviderId::Mts;
-        if (keys & HidNpadButton_B) { screen_ = rentalSession_.state().pending ? Screen::Recovery : Screen::Games; return; }
-        if (!providerServices(loginProvider_)) return;
-        if (keys & HidNpadButton_A) refreshProfile();
-        else if ((keys & HidNpadButton_X) && !rentalSession_.state().pending) {
-            start(Task::ProviderForget,[this] { loginAuth().forget(); return std::monostate{}; });
-        } else if ((keys & HidNpadButton_R) && loginProvider_ == fog::ProviderId::Mts) loadSessions();
-        else if ((keys & HidNpadButton_R) && rentalSession_.state().pairedPending) recoverSession();
-        else if ((keys & HidNpadButton_R) && loginProvider_ == fog::ProviderId::FogHub && !rentalSession_.state().pending)
-            openSessionRating();
-        return;
-    }
+    if (screen_ == Screen::Profile) { inputProfile(keys); return; }
     if (screen_ == Screen::Checkout) {
         if (keys & HidNpadButton_Y) openProfile();
         else if (keys & HidNpadButton_B) queueCheckoutStop();
         else if ((keys & HidNpadButton_A) && (rentalSession_.state().pairedPending ? pairedServices_->auth().authenticated() : auth_.authenticated())) pollCheckout(true);
-        else if ((keys & HidNpadButton_X) && !rentalSession_.state().pairedPending && rentalSession_.state().checkoutPending) screen_ = Screen::ManualResolution;
+        else if ((keys & HidNpadButton_X) && canManuallyResolveRental()) screen_ = Screen::ManualResolution;
         return;
     }
     if (screen_ == Screen::Stopping || screen_ == Screen::Recovery) {
         if (keys & HidNpadButton_Y) openProfile();
-        else if ((keys & HidNpadButton_X) && !rentalSession_.state().pairedPending && rentalSession_.state().checkoutPending) screen_ = Screen::ManualResolution;
+        else if ((keys & HidNpadButton_X) && canManuallyResolveRental()) screen_ = Screen::ManualResolution;
         else if ((keys & HidNpadButton_B) && rentalSession_.paused()) {
             loadGames(); sidebar_ = true; status_ = uiText::Server::RecoveryStillPending;
         }
@@ -60,24 +76,15 @@ void ApplicationController::input(u64 keys) {
         }
         return;
     }
-    if (screen_ == Screen::Consent) {
-        if (keys & HidNpadButton_A) beginLogin();
-        else if (keys & HidNpadButton_B) {
-            screen_ = rentalSession_.state().pending ? Screen::Recovery : loginReturn_;
-            if (screen_ == Screen::Games && catalog_.items().empty()) loadGames();
-        }
-        return;
-    }
-    if (screen_ == Screen::Auth) {
-        if (keys & HidNpadButton_A) enterCode();
-        else if (keys & HidNpadButton_B) {
-            screen_ = rentalSession_.state().pending ? Screen::Recovery : loginReturn_;
-            if (screen_ == Screen::Games && catalog_.items().empty()) loadGames();
+    if (screen_ == Screen::Consent || screen_ == Screen::Auth) {
+        if (keys & HidNpadButton_B) cancelSignIn();
+        else if (keys & HidNpadButton_A) {
+            if (screen_ == Screen::Consent) beginLogin(); else enterCode();
         }
         return;
     }
     if (screen_ == Screen::ConnectConsent) {
-        if (keys & HidNpadButton_A) connectSession();
+        if ((keys & HidNpadButton_A) && selection_ < sessions_.size()) connectSession();
         else if (keys & HidNpadButton_B) screen_ = Screen::Sessions;
         return;
     }
@@ -87,8 +94,12 @@ void ApplicationController::input(u64 keys) {
     if (screen_ == Screen::ControllerSettings) { inputControllerSettings(keys); return; }
     if (screen_ == Screen::Genres) { inputGenres(keys); return; }
     if (sidebar_) {
-        if (keys & (HidNpadButton_Up | HidNpadButton_StickLUp)) nav_ = (nav_ + 4) % 5;
-        if (keys & (HidNpadButton_Down | HidNpadButton_StickLDown)) nav_ = (nav_ + 1) % 5;
+        const int direction = keys & (HidNpadButton_Up | HidNpadButton_StickLUp) ? -1 :
+            keys & (HidNpadButton_Down | HidNpadButton_StickLDown) ? 1 : 0;
+        if (direction) {
+            nav_ = (nav_ + 6 + direction) % 6;
+            if (nav_ == 2 && selectedProvider_ == fog::ProviderId::FogHub) nav_ += direction;
+        }
         if (keys & (HidNpadButton_B | HidNpadButton_Right | HidNpadButton_StickLRight)) sidebar_ = false;
         if (keys & HidNpadButton_Y) { openProfile(); }
         if (keys & HidNpadButton_A) {
@@ -96,18 +107,21 @@ void ApplicationController::input(u64 keys) {
             if (nav_ == 0) searchGames();
             else if (nav_ == 1) { search_.clear(); genreId_ = 0; genreBarFocused_ = false; loadGames(); }
             else if (nav_ == 2) loadPlayStation();
-            else if (nav_ == 3) loadHistory();
+            else if (nav_ == 3) openVkPlay();
+            else if (nav_ == 4) loadHistory();
             else screen_ = Screen::Settings;
         }
         return;
     }
+    if (vkPlayScreen()) { inputVkPlay(keys); return; }
     if (keys & HidNpadButton_Y) { openProfile(); return; }
     if (keys & HidNpadButton_B) {
         if (screen_ == Screen::PlayStationDetails) screen_ = Screen::PlayStation;
         else if (screen_ == Screen::Details) {
             screen_ = detailsFromAutomatic_ ? Screen::GameDetail : Screen::Computers;
             if (detailsFromAutomatic_) selection_ = automaticSelection_;
-            if (detailsFromAutomatic_) latency_.cancel(); else latency_.request();
+            if (detailsFromAutomatic_ || selectedProvider_ == fog::ProviderId::FogHub) latency_.cancel();
+            else latency_.request();
         }
         else if (screen_ == Screen::Computers) { latency_.cancel(); screen_ = Screen::GameDetail; selection_ = 4; }
         else if (screen_ == Screen::GameDetail) { latency_.cancel(); screen_ = Screen::Games; selection_ = catalog_.selected(); }
@@ -142,8 +156,16 @@ void ApplicationController::input(u64 keys) {
         }
         return;
     }
-    if (screen_ == Screen::Details) { if (keys & HidNpadButton_A) createSession(); else if ((keys & HidNpadButton_X) && !detailsFromAutomatic_) latency_.request(); return; }
+    if (screen_ == Screen::Details) {
+        if (keys & HidNpadButton_A) createSession();
+        else if ((keys & HidNpadButton_X) && !detailsFromAutomatic_ && selectedProvider_ == fog::ProviderId::Mts) latency_.request();
+        return;
+    }
     if (screen_ == Screen::GameDetail) {
+        if (selectedProvider_ == fog::ProviderId::FogHub) {
+            if (keys & HidNpadButton_A) { computerPage_ = 1; loadComputers(); }
+            return;
+        }
         if ((keys & (HidNpadButton_Up | HidNpadButton_StickLUp)) && selection_) --selection_;
         if ((keys & (HidNpadButton_Down | HidNpadButton_StickLDown)) && selection_ < 4) ++selection_;
         if ((keys & HidNpadButton_Left) && selection_ > 1 && selection_ < 4) --selection_;
@@ -164,18 +186,28 @@ void ApplicationController::input(u64 keys) {
         return;
     }
     if (screen_ == Screen::Settings) {
-        moveGrid(keys, 6, 2);
+        moveGrid(keys, 7, 2);
         if (keys & HidNpadButton_A) {
             if (!selection_) { screen_ = Screen::ImageSettings; selection_ = 0; }
             else if (selection_ == 1) { screen_ = Screen::ControllerSettings; selection_ = 0; }
             else if (selection_ == 2) { screen_ = Screen::ConnectionSettings; selection_ = 0; }
             else if (selection_ == 3) loadSessions();
             else if (selection_ == 4) { openProfile(); }
-            else { screen_ = Screen::RumbleSettings; selection_ = 0; }
+            else if (selection_ == 5) { screen_ = Screen::RumbleSettings; selection_ = 0; }
+            else toggleGameProvider();
         }
         return;
     }
-    if (screen_ == Screen::History) { moveGrid(keys,history_.size(),fog::ui::HistoryColumns); if (keys & HidNpadButton_X) loadHistory(); return; }
+    if (screen_ == Screen::History) {
+        moveGrid(keys,history_.size(),fog::ui::HistoryColumns);
+        if (keys & HidNpadButton_X) loadHistory();
+        else if ((keys & HidNpadButton_A) && selectedProvider_ == fog::ProviderId::FogHub && selection_ < history_.size()) {
+            const auto& selected = history_[selection_];
+            if (selected.status == fog::HistoryStatus::Finished) openSessionRating(selected.id);
+            else status_ = "Отзыв доступен после завершения аренды.";
+        }
+        return;
+    }
     if (screen_ == Screen::Sessions) {
         moveGrid(keys,sessions_.size(),1);
         if (keys & HidNpadButton_X) loadSessions();
@@ -195,16 +227,25 @@ void ApplicationController::input(u64 keys) {
         if (keys & HidNpadButton_X) searchGames();
         else if (keys & HidNpadButton_R) retryCatalog();
         else if (keys & HidNpadButton_A) {
-            if (homeCatalog_.recentFocused(catalog_,recentGames_.items().size())) {
-                if (homeCatalog_.selected() < recentGames_.items().size())
-                    selectCatalogGame(recentGames_.items()[homeCatalog_.selected()].catalogItem());
+            const auto& recent = recentGames_.items(selectedProvider_);
+            if (homeCatalog_.recentFocused(catalog_,recent.size())) {
+                if (homeCatalog_.selected() < recent.size())
+                    selectCatalogGame(recent[homeCatalog_.selected()].catalogItem());
             } else if (count) selectCatalogGame(catalog_.items().at(selection_));
         }
     } else {
         if (keys & HidNpadButton_X) loadComputers();
         else if (keys & HidNpadButton_R) { if (!computers_.empty()) { ++computerPage_; loadComputers(); } }
         else if (keys & HidNpadButton_L) { if (computerPage_ > 1) { --computerPage_; loadComputers(); } }
-        else if (count && (keys & HidNpadButton_A)) { detailsFromAutomatic_ = false; screen_ = Screen::Details; latency_.request(); }
+        else if (count && (keys & HidNpadButton_A)) {
+            const auto& pc = computers_.at(selection_);
+            if (selectedProvider_ == fog::ProviderId::FogHub && !pc.launchable) {
+                status_ = uiText::Server::Unavailable;
+                return;
+            }
+            detailsFromAutomatic_ = false; screen_ = Screen::Details;
+            if (selectedProvider_ == fog::ProviderId::Mts) latency_.request();
+        }
     }
 }
 

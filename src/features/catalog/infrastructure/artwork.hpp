@@ -16,7 +16,7 @@ struct SDL_Texture;
 namespace fog {
 constexpr std::size_t maxArtworkBytes = 4 * 1024 * 1024;
 constexpr std::size_t maxArtworkPixels = 1024 * 1024;
-// Only anonymous public FogPlay previews and canonical Steam header images are permitted.
+// Only anonymous public FogPlay/VK Play previews and canonical Steam headers are permitted.
 struct ArtworkPixels {
     int width = 0;
     int height = 0;
@@ -24,6 +24,9 @@ struct ArtworkPixels {
 };
 // Inspect WebP/JPEG/PNG dimensions before allocating decoded pixels. Throws on invalid data.
 ArtworkPixels decodeArtwork(const std::vector<std::uint8_t>& bytes);
+
+// Native SSL trust selection for validated public artwork URLs.
+const char* artworkCertificateBundle(const std::string& url) noexcept;
 
 // Compressed public WebP/JPEG/PNG files only. Empty directory disables disk storage on hosts.
 // Limits include metadata and in-progress temporary files; lower values aid host tests.
@@ -53,6 +56,9 @@ public:
     // No valid candidates is exhausted; queue capacity never counts as a failure.
     bool exhausted(const std::vector<std::string>& urls) const;
     void update(SDL_Renderer* renderer);
+    // Fixed numeric snapshots only, coalesced at most once per five seconds.
+    // force is for a final flush or deterministic host checks. No URLs are included.
+    bool pollDiagnostic(std::string& event, bool force = false);
     // Borrowed pointer, valid until the next update/stop; null while unavailable.
     SDL_Texture* get(const std::string& url);
     SDL_Texture* get(const std::vector<std::string>& urls);

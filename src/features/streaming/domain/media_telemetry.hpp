@@ -1,4 +1,5 @@
 #pragma once
+#include "features/streaming/domain/frame_trace.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -133,6 +134,7 @@ struct Image {
 };
 struct Percentiles { std::uint64_t samples=0,p50Us=0,p95Us=0,p99Us=0,overflowLifetime=0; };
 struct Latency {
+    FrameTraceSnapshot frameTrace;
     std::array<Percentiles,3> stages{}; // first packet to SDL return, assembly wait, completed-new-present gap
     std::uint64_t lateThresholdUs=0,lateCount=0,latePpm=0,unavailableAge=0,unavailableWait=0,originMisses=0;
     Scope scope=Scope::Rolling5s;

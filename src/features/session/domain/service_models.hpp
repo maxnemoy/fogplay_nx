@@ -15,6 +15,7 @@ struct StartRentalRequest {
     EntityId offerId;
     EntityId gameId;
     bool ownAccount = false;
+    std::optional<Money> expectedHourlyPrice = std::nullopt;
 };
 struct Rental { RentalId id; std::string computerName; std::optional<EntityId> computerId; };
 struct PaymentAction { std::string url; std::string amount; };

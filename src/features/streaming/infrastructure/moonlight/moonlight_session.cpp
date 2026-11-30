@@ -1268,9 +1268,18 @@ bool MoonlightSession::begin(const fog::PairedEndpoint& endpoint, const std::str
             } catch (...) { state->fail("Moonlight pairing worker failed"); }
             // The worker owns its PIN copy until completion. Never put it in logs.
             for (volatile char& digit : pin) digit = 0;
-            state->paired = success; state->pairOK = success; state->pairDone = true; state->changed.notify_all();
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->paired = success; state->pairOK = success; state->pairDone = true;
+            }
+            state->changed.notify_all();
         });
-    } catch (...) { state->fail("Cannot start Moonlight pairing worker"); state->pairDone = true; return false; }
+    } catch (...) {
+        state->fail("Cannot start Moonlight pairing worker");
+        { std::lock_guard<std::mutex> lock(state->mutex); state->pairDone = true; }
+        state->changed.notify_all();
+        return false;
+    }
     return true;
 }
 bool MoonlightSession::waitReady() {

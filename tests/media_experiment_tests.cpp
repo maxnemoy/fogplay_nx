@@ -1,6 +1,7 @@
 #include "features/streaming/infrastructure/media.hpp"
 #include "features/streaming/infrastructure/media_frame_queue.hpp"
 #include "features/streaming/infrastructure/media_experiments.hpp"
+#include "features/streaming/infrastructure/media_color_conversion.hpp"
 #include "features/streaming/infrastructure/video_image_diagnostics.hpp"
 #include "media_experiment_client.hpp"
 #include <SDL.h>
@@ -25,10 +26,20 @@ static std::map<SDL_Texture*, Uint32> textures;
 static unsigned nvCreates = 0, nvUploads = 0, yuvUploads = 0;
 static bool failNvCreate = false, failNvUpload = false, failYuvCreate = false, failYuvUpload = false;
 static bool negative = false, synthetic = true;
-static bool hardware = false;
+static bool hardware = false, solidColor = false;
+static int frameColorspace = AVCOL_SPC_UNSPECIFIED, frameRange = AVCOL_RANGE_UNSPECIFIED;
 static unsigned transfers = 0;
 static int imageWidth = 63, imageHeight = 35;
 static SDL_Texture* drawn = nullptr;
+static bool deferCopies = false, failCopy = false;
+struct DeferredCopy {
+    SDL_Renderer* renderer;
+    SDL_Texture* texture;
+    SDL_Rect source{}, destination{};
+    bool hasSource = false, hasDestination = false;
+};
+static std::vector<DeferredCopy> deferredCopies;
+static std::vector<SDL_YUV_CONVERSION_MODE> deferredModes;
 static constexpr bool nv12Api = SDL_VERSION_ATLEAST(2, 0, 16);
 static thread_local unsigned pixelSeed = 0;
 static std::mutex uploadMutex;
@@ -36,8 +47,11 @@ static std::condition_variable uploadChanged;
 static bool holdUpload = false, uploadEntered = false, producerDone = false;
 static std::set<const Uint8*> workerUploadBuffers;
 static void ui() { assert(std::this_thread::get_id() == uiThread); }
-static unsigned char luma(int x, int y) { return static_cast<unsigned char>(32 + (x + 3 * y + pixelSeed) % 180); }
-static unsigned char chroma(int x, int y) { return static_cast<unsigned char>(64 + (3 * x + y + pixelSeed) % 100); }
+static unsigned char luma(int x, int y) { return solidColor ? 81 : static_cast<unsigned char>(32 + (x + 3 * y + pixelSeed) % 180); }
+static unsigned char chroma(int x, int y) {
+    if (solidColor) return x % 2 ? 240 : 90;
+    return static_cast<unsigned char>(64 + (3 * x + y + pixelSeed) % 100);
+}
 static void inspectHeldUpload(const Uint8* pixels) {
     std::unique_lock<std::mutex> lock(uploadMutex);
     if (!holdUpload) return;
@@ -54,6 +68,7 @@ extern "C" SDL_Texture* __real_SDL_CreateTexture(SDL_Renderer*, Uint32, int, int
 extern "C" void __real_SDL_DestroyTexture(SDL_Texture*);
 extern "C" int __real_SDL_UpdateYUVTexture(SDL_Texture*, const SDL_Rect*, const Uint8*, int, const Uint8*, int, const Uint8*, int);
 extern "C" int __real_SDL_RenderCopy(SDL_Renderer*, SDL_Texture*, const SDL_Rect*, const SDL_Rect*);
+extern "C" int __real_SDL_RenderFlush(SDL_Renderer*);
 extern "C" int __wrap_avcodec_receive_frame(AVCodecContext* codec, AVFrame* frame) {
     const int rc = __real_avcodec_receive_frame(codec, frame);
     if (rc || !synthetic) return rc;
@@ -61,6 +76,8 @@ extern "C" int __wrap_avcodec_receive_frame(AVCodecContext* codec, AVFrame* fram
     pixelSeed = static_cast<unsigned>(pts) % 19;
     av_frame_unref(frame);
     frame->format = AV_PIX_FMT_NV12; frame->width = imageWidth; frame->height = imageHeight; frame->pts = pts;
+    frame->colorspace = static_cast<AVColorSpace>(frameColorspace);
+    frame->color_range = static_cast<AVColorRange>(frameRange);
     assert(av_frame_get_buffer(frame, 32) == 0);
     const auto layout = MediaPixelLayout::make(imageWidth, imageHeight);
     assert(frame->linesize[0] >= imageWidth && frame->linesize[1] >= 2 * layout.chromaWidth);
@@ -77,9 +94,18 @@ extern "C" int __wrap_avcodec_receive_frame(AVCodecContext* codec, AVFrame* fram
 }
 extern "C" int __wrap_av_hwframe_transfer_data(AVFrame* target, const AVFrame* source, int) {
     ++transfers;
-    const int result = av_frame_ref(target, source);
-    av_buffer_unref(&target->hw_frames_ctx);
-    return result;
+    av_frame_unref(target);
+    target->format = source->format; target->width = source->width; target->height = source->height;
+    const int result = av_frame_get_buffer(target, 32);
+    if (result < 0) return result;
+    const auto layout = MediaPixelLayout::make(source->width, source->height);
+    for (int y = 0; y < source->height; ++y)
+        std::memcpy(target->data[0] + y * target->linesize[0], source->data[0] + y * source->linesize[0], source->width);
+    for (int y = 0; y < layout.chromaHeight; ++y)
+        std::memcpy(target->data[1] + y * target->linesize[1], source->data[1] + y * source->linesize[1],
+            2 * layout.chromaWidth);
+    assert(target->colorspace == AVCOL_SPC_UNSPECIFIED && target->color_range == AVCOL_RANGE_UNSPECIFIED);
+    return 0;
 }
 extern "C" SDL_Texture* __wrap_SDL_CreateTexture(SDL_Renderer* renderer, Uint32 format, int access, int w, int h) {
     ui();
@@ -131,7 +157,25 @@ extern "C" int __wrap_SDL_UpdateYUVTexture(SDL_Texture* texture, const SDL_Rect*
     return __real_SDL_UpdateYUVTexture(texture, rect, y, yp, u, up, v, vp);
 }
 extern "C" int __wrap_SDL_RenderCopy(SDL_Renderer* renderer, SDL_Texture* texture, const SDL_Rect* src, const SDL_Rect* dst) {
-    ui(); drawn = texture; return __real_SDL_RenderCopy(renderer, texture, src, dst);
+    ui(); drawn = texture;
+    if (failCopy) return -1;
+    if (!deferCopies) return __real_SDL_RenderCopy(renderer, texture, src, dst);
+    DeferredCopy copy{renderer,texture};
+    if (src) { copy.source=*src; copy.hasSource=true; }
+    if (dst) { copy.destination=*dst; copy.hasDestination=true; }
+    deferredCopies.push_back(copy);
+    return 0;
+}
+extern "C" int __wrap_SDL_RenderFlush(SDL_Renderer* renderer) {
+    ui();
+    auto pending=std::move(deferredCopies); deferredCopies.clear();
+    for (const auto& copy : pending) {
+        deferredModes.push_back(SDL_GetYUVConversionMode());
+        const int result=__real_SDL_RenderCopy(copy.renderer,copy.texture,
+            copy.hasSource ? &copy.source : nullptr,copy.hasDestination ? &copy.destination : nullptr);
+        if (result != 0) return result;
+    }
+    return __real_SDL_RenderFlush(renderer);
 }
 static void feed(fog::Media& media, const Bytes& bytes) {
     media.video(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
@@ -181,7 +225,7 @@ static void queueAndPool() {
     MediaFrameQueue::Frame output; std::uint64_t dropped = 0;
     assert(queue.take(output, {}, dropped));
     other = pool->acquire(); assert(other.data() != original);
-    output = {}; other = pool->acquire(); assert(other.data() == original);
+    output = {}; other = pool->acquire(); assert(other.data() == original && other.size() == 100);
     std::array<Bytes, 3> buffers;
     for (auto& bytes : buffers) { bytes.resize(100); pool->recycle(bytes); }
     assert(pool->acquire().capacity() != 0 && pool->acquire().capacity() != 0 && pool->acquire().capacity() == 0);
@@ -295,9 +339,89 @@ static void workerPresentation(SDL_Renderer* renderer, stream::VideoCodec codec,
         " heldBufferAddresses=" << workerUploadBuffers.size() <<
         " depth1 evictions, immutable held bytes, generation rejection/reset, ring/spare destruction, bounded reuse\n";
 }
+#if SDL_VERSION_ATLEAST(2, 0, 10)
+static std::array<unsigned char,4> renderedPixel(SDL_Renderer* renderer) {
+    std::array<unsigned char,4> pixel{};
+    const SDL_Rect center{640,360,1,1};
+    assert(SDL_RenderReadPixels(renderer,&center,SDL_PIXELFORMAT_RGBA32,pixel.data(),4)==0);
+    return pixel;
+}
+static void colorPipeline(SDL_Renderer* renderer, stream::VideoCodec codec, const Bytes& bytes) {
+    constexpr std::array<unsigned char,4> bt601{254,0,0,255}, bt709{255,24,0,255};
+    struct Case {
+        int colorspace, range;
+        std::array<unsigned char,4> expected;
+        SDL_YUV_CONVERSION_MODE mode;
+        bool fullRange;
+    };
+    synthetic=true; negative=false; hardware=true; solidColor=true;
+    imageWidth=64; imageHeight=36;
+    for (const auto policy : {fog::Media::WorkerPolicy::Mts,fog::Media::WorkerPolicy::FogHub}) {
+        const bool fogHub=policy==fog::Media::WorkerPolicy::FogHub;
+        const std::array<Case,4> cases{{
+            {AVCOL_SPC_BT709,AVCOL_RANGE_MPEG,bt709,SDL_YUV_CONVERSION_BT709,false},
+            {AVCOL_SPC_BT470BG,AVCOL_RANGE_MPEG,bt601,SDL_YUV_CONVERSION_BT601,false},
+            {AVCOL_SPC_UNSPECIFIED,AVCOL_RANGE_UNSPECIFIED,fogHub ? bt709 : bt601,
+                fogHub ? SDL_YUV_CONVERSION_BT709 : SDL_YUV_CONVERSION_AUTOMATIC,false},
+            {AVCOL_SPC_BT709,AVCOL_RANGE_JPEG,{},SDL_YUV_CONVERSION_JPEG,true}
+        }};
+        drawn=nullptr;
+        MediaExperimentClient client(codec);
+        fog::Media media(renderer,codec,true);
+        media.startWorkers(client,60,policy);
+        auto slot=std::chrono::steady_clock::now();
+        for (const auto& test : cases) {
+            frameColorspace=test.colorspace; frameRange=test.range;
+            SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_JPEG);
+            assert(completed(client.push(bytes)));
+            slot+=std::chrono::milliseconds(17);
+            assert(media.preparePresentation(slot));
+            assert(SDL_GetYUVConversionMode()==SDL_YUV_CONVERSION_JPEG);
+            deferCopies=true; deferredModes.clear();
+            const bool preexisting=drawn!=nullptr;
+            if (preexisting) assert(SDL_RenderCopy(renderer,drawn,nullptr,nullptr)==0);
+            assert(media.draw());
+            deferCopies=false;
+            assert(deferredCopies.empty() && deferredModes.size()==(preexisting ? 2u : 1u));
+            if (preexisting) assert(deferredModes.front()==SDL_YUV_CONVERSION_JPEG);
+            assert(deferredModes.back()==test.mode && SDL_GetYUVConversionMode()==SDL_YUV_CONVERSION_JPEG);
+            const auto pixel=renderedPixel(renderer);
+            if (test.fullRange) assert((pixel==std::array<unsigned char,4>{238,13,13,255}));
+            else assert(pixel==test.expected);
+        }
+        if (!fogHub) {
+            frameColorspace=AVCOL_SPC_BT709; frameRange=AVCOL_RANGE_MPEG;
+            assert(completed(client.push(bytes)));
+            slot+=std::chrono::milliseconds(17);
+            assert(media.preparePresentation(slot));
+            SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_JPEG);
+            failCopy=true;
+            bool failed=false; try { media.draw(); } catch (const std::runtime_error&) { failed=true; }
+            failCopy=false;
+            assert(failed && SDL_GetYUVConversionMode()==SDL_YUV_CONVERSION_JPEG);
+            assert(media.draw() && renderedPixel(renderer)==bt709);
+        }
+        media.stopWorkers();
+        assert(!media.workersRunning());
+    }
+    deferCopies=false; deferredCopies.clear(); deferredModes.clear();
+    hardware=false; solidColor=false;
+    frameColorspace=AVCOL_SPC_UNSPECIFIED; frameRange=AVCOL_RANGE_UNSPECIFIED;
+    SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_AUTOMATIC);
+    std::cout << "PASS color pipeline: pixel-only HW transfer, MTS/FH explicit/unspecified/range, queue/reused textures, "
+        "pre-existing/deferred execution, error/state restoration\n";
+}
+#endif
 int main(int argc, char** argv) {
     assert(argc == 2 || argc == 3);
     const auto codec = argc == 3 ? stream::VideoCodec::H265 : stream::VideoCodec::H264;
+    assert(mediaYuvConversionMode(AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, false) == SDL_YUV_CONVERSION_BT709);
+    assert(mediaYuvConversionMode(AVCOL_SPC_BT470BG, AVCOL_RANGE_MPEG, false) == SDL_YUV_CONVERSION_BT601);
+    assert(mediaYuvConversionMode(AVCOL_SPC_SMPTE170M, AVCOL_RANGE_MPEG, true) == SDL_YUV_CONVERSION_BT601);
+    assert(mediaYuvConversionMode(AVCOL_SPC_BT709, AVCOL_RANGE_JPEG, true) == SDL_YUV_CONVERSION_JPEG);
+    assert(mediaYuvConversionMode(AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED, true) == SDL_YUV_CONVERSION_BT709);
+    assert(mediaYuvConversionMode(AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED, false) == SDL_YUV_CONVERSION_AUTOMATIC);
+    assert(mediaYuvConversionMode(AVCOL_SPC_BT2020_NCL, AVCOL_RANGE_MPEG, true) == SDL_YUV_CONVERSION_AUTOMATIC);
     std::ifstream file(argv[1], std::ios::binary); Bytes bytes((std::istreambuf_iterator<char>(file)), {}); assert(!bytes.empty());
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1); SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
     assert(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) == 0);
@@ -344,6 +468,10 @@ int main(int argc, char** argv) {
     assert(textures.empty());
     workerPresentation(renderer, codec, bytes);
     assert(textures.empty());
+#if SDL_VERSION_ATLEAST(2, 0, 10)
+    colorPipeline(renderer,codec,bytes);
+    assert(textures.empty());
+#endif
     assert(FOGPLAY_MEDIA_NV12 && nv12Api ? nvCreates && nvUploads : !nvCreates && !nvUploads);
     SDL_DestroyRenderer(renderer); SDL_FreeSurface(surface); SDL_Quit();
     std::cout << "PASS media experiments codec=" << stream::videoCodecName(codec) << " NV12=" << FOGPLAY_MEDIA_NV12 << " pool=" << FOGPLAY_MEDIA_CPU_POOL <<

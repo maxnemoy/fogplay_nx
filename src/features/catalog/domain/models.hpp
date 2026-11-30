@@ -24,6 +24,7 @@ struct Computer {
     Availability availability = Availability::Unknown;
     bool listed = false, launchable = false;
     std::vector<RouteLatency> latencyRoutes;
+    std::optional<int> providerPingMs = std::nullopt;
 };
 struct AutomaticComputers {
     std::vector<Computer> cheapest, balanced, powerful;
@@ -53,6 +54,7 @@ public:
     virtual Page<Game> games(const GameQuery&) = 0;
     virtual Game game(const EntityId&) = 0;
     virtual Page<Computer> computers(const ComputerQuery&) = 0;
+    virtual std::optional<Computer> computer(const EntityId&) { return std::nullopt; }
     virtual AutomaticComputers recommend(const ComputerQuery&) = 0;
     virtual std::vector<Computer> playStationComputers(const CatalogProgress& = {}, const CatalogCancellation& = {}) = 0;
     virtual void cancel() noexcept = 0;

@@ -56,7 +56,7 @@ public:
         if (!pixels.capacity() || pixels.capacity() > maximumBytes) return;
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& slot : spare_) if (!slot.capacity()) {
-            pixels.clear(); slot.swap(pixels); return;
+            slot.swap(pixels); return;
         }
     }
     void clear() noexcept {

@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "features/auth/infrastructure/foghub_cookie_storage.hpp"
+#include "features/providers/infrastructure/foghub_transport.hpp"
 #include "core/domain/repository_error.hpp"
 #include "core/storage/storage.hpp"
 
@@ -31,6 +32,8 @@ bool valid(const SavedCookies& saved) {
         !std::all_of(saved.account.begin(), saved.account.end(),
             [](unsigned char c) { return c >= 32 && c != 127; }) ||
         saved.cookies.size() > maxCookieCount) return false;
+    if (!saved.bearerToken.empty())
+        return saved.cookies.empty() && validGamerToken(saved.bearerToken);
     std::size_t total = saved.account.size();
     for (const auto& cookie : saved.cookies) {
         if (cookie.empty() || cookie.size() > maxCookieBytes ||
@@ -110,16 +113,21 @@ public:
                     if (depth > 2) storageFailure();
                     return true;
                 }, false);
-            if (!data.is_object() || data.size() != 4 ||
-                !data.at("version").is_number_integer() || data.at("version") != 1 ||
-                !data.at("provider").is_string() || data.at("provider") != "foghub" ||
-                !data.at("account").is_string() || !data.at("cookies").is_array() ||
-                data.at("cookies").size() > maxCookieCount) storageFailure();
+            if (!data.is_object() || data.size() != 4 || !data.at("version").is_number_integer() ||
+                data.at("provider") != "foghub" || !data.at("account").is_string()) storageFailure();
             SavedCookies saved{data.at("account").get<std::string>(), {}};
-            for (const auto& cookie : data.at("cookies")) {
-                if (!cookie.is_string()) storageFailure();
-                saved.cookies.push_back(cookie.get<std::string>());
-            }
+            if (data.at("version") == 1) {
+                const auto& cookies = data.at("cookies");
+                if (!cookies.is_array() || cookies.size() > maxCookieCount) storageFailure();
+                for (const auto& cookie : cookies) {
+                    if (!cookie.is_string()) storageFailure();
+                    saved.cookies.push_back(cookie.get<std::string>());
+                }
+            } else if (data.at("version") == 2) {
+                const auto& token = data.at("token");
+                if (!token.is_string() || token.get_ref<const std::string&>().empty()) storageFailure();
+                saved.bearerToken = token.get<std::string>();
+            } else storageFailure();
             if (!valid(saved)) storageFailure();
             return saved;
         } catch (...) { storageFailure(); }
@@ -128,8 +136,15 @@ public:
     void save(const SavedCookies& saved) override {
         try {
             if (!valid(saved)) storageFailure();
-            const auto bytes = nlohmann::json{{"version", 1}, {"provider", "foghub"},
-                {"account", saved.account}, {"cookies", saved.cookies}}.dump() + "\n";
+            nlohmann::json data{{"provider", "foghub"}, {"account", saved.account}};
+            if (saved.bearerToken.empty()) {
+                data["version"] = 1;
+                data["cookies"] = saved.cookies;
+            } else {
+                data["version"] = 2;
+                data["token"] = saved.bearerToken;
+            }
+            const auto bytes = data.dump() + "\n";
             if (bytes.size() > maxFileBytes) storageFailure();
             replaceStorage(path_, bytes);
         } catch (...) { storageFailure(); }

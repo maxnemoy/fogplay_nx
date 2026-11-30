@@ -12,6 +12,7 @@
 #include "features/streaming/infrastructure/media_decoder_diagnostics.hpp"
 #include "features/streaming/infrastructure/media_frame_queue.hpp"
 #include "features/streaming/infrastructure/media_experiments.hpp"
+#include "features/streaming/infrastructure/media_color_conversion.hpp"
 #include "features/streaming/infrastructure/video_image_diagnostics.hpp"
 #include "features/streaming/infrastructure/video_watchdog.hpp"
 #include "core/diagnostics/thread_observation.hpp"
@@ -74,6 +75,39 @@ void releaseDecoderLogging() {
     if (--callbackUsers == 0) av_log_set_callback(av_log_default_callback);
 }
 using DecoderClock = std::chrono::steady_clock;
+#if SDL_VERSION_ATLEAST(2, 0, 8)
+class YuvConversionScope {
+public:
+    YuvConversionScope(SDL_Renderer* renderer, SDL_YUV_CONVERSION_MODE mode)
+        : renderer_(renderer), previous_(SDL_GetYUVConversionMode()) {
+#if SDL_VERSION_ATLEAST(2, 0, 10)
+        // Global conversion state must also cover commands queued before video.
+        if (SDL_RenderFlush(renderer_) != 0) return;
+#endif
+        SDL_SetYUVConversionMode(mode);
+        active_ = true;
+    }
+    ~YuvConversionScope() { restore(); }
+    bool active() const noexcept { return active_; }
+    int finish() {
+        int result = 0;
+#if SDL_VERSION_ATLEAST(2, 0, 10)
+        if (active_) result = SDL_RenderFlush(renderer_);
+#endif
+        restore();
+        return result;
+    }
+    void restore() {
+        if (!active_) return;
+        SDL_SetYUVConversionMode(previous_);
+        active_ = false;
+    }
+private:
+    SDL_Renderer* renderer_;
+    SDL_YUV_CONVERSION_MODE previous_;
+    bool active_ = false;
+};
+#endif
 struct StageTiming {
     std::atomic<std::uint64_t> calls{0}, total{0}, maximum{0};
     void record(DecoderClock::time_point start) {
@@ -102,8 +136,7 @@ mt::StageDistributionValue distributionValue(const metrics::StageDistributionSna
 // Worker readers receive only its published scalar distribution snapshot.
 struct ProfileStageTiming : StageTiming {
     metrics::StageDistribution<> distribution;
-    void record(DecoderClock::time_point start) {
-        const auto end = DecoderClock::now();
+    void record(DecoderClock::time_point start, DecoderClock::time_point end = DecoderClock::now()) {
         const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
         recordValue(elapsed);
         if constexpr (metrics::collects(metrics::DiagnosticClass::StageDistribution))
@@ -139,6 +172,9 @@ struct Media::Impl {
     SDL_Texture* spareTexture = nullptr;
     int spareWidth = 0, spareHeight = 0;
     Uint32 textureFormat = SDL_PIXELFORMAT_IYUV, spareFormat = SDL_PIXELFORMAT_IYUV;
+    SDL_YUV_CONVERSION_MODE textureConversionMode = SDL_YUV_CONVERSION_AUTOMATIC;
+    SDL_YUV_CONVERSION_MODE spareConversionMode = SDL_YUV_CONVERSION_AUTOMATIC;
+    bool fogHubColorContract = false;
     bool nv12UploadAvailable = FOGPLAY_MEDIA_NV12 != 0 && SDL_VERSION_ATLEAST(2, 0, 16);
     std::uint64_t nv12Fallbacks = 0;
     std::vector<unsigned char> fallbackPixels;
@@ -165,6 +201,8 @@ struct Media::Impl {
     detail::VideoFrameOrigins frameOrigins;
     detail::VideoFrameOrigin pendingOrigin, uploadedOrigin;
     detail::VideoLatencyMetrics latency;
+    mt::FrameTraceJournal frameTrace;
+    std::uint64_t decoderGeneration = 0;
     std::int64_t nextFrameToken = 0;
     std::atomic<std::uint64_t> originMisses{0};
     detail::VideoImageDiagnostics image;
@@ -361,8 +399,8 @@ struct Media::Impl {
         }
     }
     std::exception_ptr emergencyError;
-    void decodeVideo(const std::byte* data, std::size_t size,
-        std::uint64_t firstPacketMs = 0, std::uint64_t enqueueMs = 0);
+    void decodeVideo(const std::byte* data, std::size_t size, std::uint64_t firstPacketMs,
+        std::uint64_t enqueueMs, const ::stream::Packet* source);
     void decodeAudio(const std::byte* data, std::size_t size, std::uint64_t enqueueMs = 0);
     bool recoverAudio(DecoderClock::time_point now);
     void clearAudioQueue(mt::AudioClearReason reason);
@@ -491,6 +529,7 @@ struct Media::Impl {
         std::swap(packet, candidate.packet);
         std::swap(scaler, candidate.scaler);
         const bool previousHardware = hw.load(); hw = candidate.hw.load(); candidate.hw = previousHardware;
+        ++decoderGeneration;
     }
     void init() {
         initVideo(videoCodec == ::stream::VideoCodec::H265);
@@ -514,8 +553,9 @@ struct Media::Impl {
             const auto receiveStart = DecoderClock::now();
             Flight::Scope receiveFlight(watchdog.decoder, Flight::Stage::DecodeReceive, decoderMetadata());
             const int rc = avcodec_receive_frame(decoder, frame);
+            const auto receivedAt = DecoderClock::now();
             receiveFlight.finish();
-            receiveTiming.record(receiveStart);
+            receiveTiming.record(receiveStart, receivedAt);
             if (rc == AVERROR(EAGAIN)) return;
             // This client never sends the drain marker; EOF is unexpected.
             if (rc < 0) codecFailure("receive_frame", rc);
@@ -536,7 +576,14 @@ struct Media::Impl {
             bool found = false;
             pendingOrigin = frameOrigins.find(pendingFrame->pts, found);
             if (!found) ++originMisses;
-            ++frames;
+            const auto ordinal = ++frames;
+            auto& trace = pendingOrigin.trace;
+            if (trace.hasRtp) {
+                trace.decodedUs = telemetryTimeUs(receivedAt);
+                trace.decodedOrdinal = ordinal;
+                trace.width = pendingFrame->width;
+                trace.height = pendingFrame->height;
+            }
             waiting = false;
         }
     }
@@ -577,6 +624,7 @@ struct Media::Impl {
             std::vector<unsigned char>(layout.size).swap(output.pixels);
         else output.pixels.resize(layout.size);
         output.width = w; output.height = h;
+        output.colorspace = pendingFrame->colorspace; output.colorRange = pendingFrame->color_range;
 #if FOGPLAY_MEDIA_NV12
         if (decoded->format == AV_PIX_FMT_NV12) {
             // CPU storage owns both planes before the decoder/transfer frame is
@@ -651,14 +699,22 @@ struct Media::Impl {
             }
         }
         SDL_Texture* target = replace ? candidate.get() : previous;
+        const auto conversionMode = detail::mediaYuvConversionMode(output.colorspace, output.colorRange, fogHubColorContract);
         const auto uploadStart = DecoderClock::now();
         int result = -1;
+#if SDL_VERSION_ATLEAST(2, 0, 8)
+        YuvConversionScope conversion(renderer, conversionMode);
+        if (!conversion.active()) throw std::runtime_error(fog::constants::error::Stream::CannotUpdateVideoTexture);
+#endif
 #if SDL_VERSION_ATLEAST(2, 0, 16)
         if (nv12) result = SDL_UpdateNVTexture(target, nullptr, y, w, y + layout.ySize, 2 * layout.chromaWidth);
         else
 #endif
         result = SDL_UpdateYUVTexture(target, nullptr, y, w, y + layout.ySize, layout.chromaWidth,
             y + layout.ySize + layout.chromaSize, layout.chromaWidth);
+#if SDL_VERSION_ATLEAST(2, 0, 8)
+        conversion.restore();
+#endif
         uploadTiming.record(uploadStart);
         if (result != 0) {
             ++imageUploadErrors;
@@ -670,8 +726,10 @@ struct Media::Impl {
         }
         if (FOGPLAY_MEDIA_TEXTURES == 2) {
             spareTexture = texture; spareWidth = textureWidth; spareHeight = textureHeight; spareFormat = textureFormat;
+            spareConversionMode = textureConversionMode;
         }
         texture = target; textureWidth = w; textureHeight = h; textureFormat = format;
+        textureConversionMode = conversionMode;
         return true;
     }
     bool uploaded(const detail::MediaFrameQueue::Frame& output) {
@@ -682,6 +740,8 @@ struct Media::Impl {
         ++uploadedFrames;
         uploadedOrigin = output.origin;
         imageUploadedAt = DecoderClock::now();
+        if (uploadedOrigin.trace.hasRtp)
+            uploadedOrigin.trace.uploadedUs = telemetryTimeUs(imageUploadedAt);
         const auto sampleStart = imageUploadedAt;
         image.uploaded(detail::VideoImageSample::inspect(output.pixels.data(), output.pixels.size(), w, h,
             output.format == detail::MediaPixelFormat::Nv12), w, h);
@@ -694,6 +754,7 @@ struct Media::Impl {
         if (!pending) return false;
         if (!presentationCadence.due(presentationSlot)) return false;
         auto output = convertPending();
+        if (output.origin.trace.hasRtp) output.origin.trace.readyUs = telemetryTimeUs();
         const bool result = upload(output);
         if (result) presentationCadence.uploaded(presentationSlot);
         pixels = std::move(output.pixels);
@@ -724,8 +785,8 @@ void Media::setVideoStallObserver(std::function<void(const mt::StallEvent&)> obs
     if (impl_->workers) throw std::logic_error("Configure video observer before starting workers");
     impl_->watchdog.startNumeric(std::move(observer));
 }
-void Media::Impl::decodeVideo(const std::byte* data, std::size_t size,
-    std::uint64_t firstPacketMs, std::uint64_t enqueueMs) {
+void Media::Impl::decodeVideo(const std::byte* data, std::size_t size, std::uint64_t firstPacketMs,
+    std::uint64_t enqueueMs, const ::stream::Packet* source) {
     const auto admittedUs = metrics::steadyNowUs();
     if (!data || !size || size > ::stream::MaxVideoAccessUnitBytes) throw std::runtime_error(fog::constants::error::Stream::InvalidVideoAccessUnit);
     auto& m = *this;
@@ -749,8 +810,24 @@ void Media::Impl::decodeVideo(const std::byte* data, std::size_t size,
     // use the original RTP timestamp. A missing decoder PTS yields no age sample.
     m.packet->pts = ++m.nextFrameToken;
     const bool hasQueueWait = enqueueMs && enqueueMs <= admittedUs / 1000;
-    m.frameOrigins.remember(m.packet->pts, {firstPacketMs,
-        hasQueueWait ? admittedUs - enqueueMs * 1000 : 0, hasQueueWait});
+    detail::VideoFrameOrigin origin;
+    origin.firstPacketMs = firstPacketMs;
+    origin.assembledQueueWaitUs = hasQueueWait ? admittedUs - enqueueMs * 1000 : 0;
+    origin.hasQueueWait = hasQueueWait;
+    if (source && source->assembledMs) {
+        auto& trace = origin.trace;
+        trace.hasRtp = true;
+        trace.firstPacketMs = source->firstPacketMs;
+        trace.lastPacketMs = source->lastPacketMs;
+        trace.assembledMs = source->assembledMs;
+        trace.assembledOrdinal = source->assembledOrdinal;
+        trace.rtpTimestamp = source->timestamp;
+        trace.firstSequence = source->firstSequence;
+        trace.lastSequence = source->lastSequence;
+        trace.decodeStartUs = admittedUs;
+        trace.decoderGeneration = m.decoderGeneration;
+    }
+    m.frameOrigins.remember(m.packet->pts, origin);
     int rc = m.sendPacket();
     if (rc == AVERROR(EAGAIN)) { m.receive(); rc = m.sendPacket(); }
     av_packet_unref(m.packet);
@@ -761,10 +838,17 @@ void Media::Impl::decodeVideo(const std::byte* data, std::size_t size,
 }
 void Media::video(const std::byte* data, std::size_t size,
     std::uint64_t firstPacketMs, std::uint64_t enqueueMs) {
+    feedVideo(data, size, firstPacketMs, enqueueMs, nullptr);
+}
+void Media::video(const ::stream::Packet& packet) {
+    feedVideo(packet.data.data(), packet.data.size(), packet.firstPacketMs, packet.enqueueMs, &packet);
+}
+void Media::feedVideo(const std::byte* data, std::size_t size, std::uint64_t firstPacketMs,
+    std::uint64_t enqueueMs, const ::stream::Packet* source) {
     impl_->requireApplicationThread();
     if (impl_->workers) throw std::logic_error("Media video is owned by worker");
     impl_->syncDiagnosticOperation();
-    try { impl_->decodeVideo(data, size, firstPacketMs, enqueueMs); }
+    try { impl_->decodeVideo(data, size, firstPacketMs, enqueueMs, source); }
     catch (...) { impl_->publishVideo(true);throw; }
     impl_->publishVideo(true);
 }
@@ -833,11 +917,12 @@ void Media::Impl::runVideo(::stream::CompressedMediaSource& client) noexcept {
                 haveGeneration = true;
                 diagnosticSourceGenerationKnown=true;
                 transportGeneration = lastGeneration;
-                decodeVideo(incoming.data.data(), incoming.data.size(), incoming.firstPacketMs, incoming.enqueueMs);
+                decodeVideo(incoming.data.data(), incoming.data.size(), incoming.firstPacketMs, incoming.enqueueMs, &incoming);
             }
             if (pending) {
                 WorkScope work{workerConvertTiming};
                 auto output = convertPending();
+                if (output.origin.trace.hasRtp) output.origin.trace.readyUs = telemetryTimeUs();
                 output.transportGeneration = incoming.videoGeneration;
                 clearPending();
                 std::lock_guard<std::mutex> lock(readyMutex);
@@ -913,7 +998,9 @@ void Media::startWorkers(::stream::CompressedMediaSource& client, int fps, Worke
     m.requireApplicationThread();
     if (m.workers) throw std::logic_error("Media workers already running");
     if (fps < 1 || fps > 120) throw std::invalid_argument("Invalid media worker frame rate");
+    m.frameTrace.breakContinuity();
     m.workerFps = fps;
+    m.fogHubColorContract = policy == WorkerPolicy::FogHub;
     ++m.workerRun;
     m.signals = client.mediaSignals();
     m.workerClient = &client;
@@ -956,6 +1043,7 @@ void Media::stopWorkers() noexcept {
     if (m.workerClient) m.workerClient->wakeMediaWaiters();
     if (m.videoWorker.joinable()) m.videoWorker.join();
     if (m.audioWorker.joinable()) m.audioWorker.join();
+    m.frameTrace.breakContinuity();
     if(hadWorkers) {
         const auto last=m.diagnosticCache.snapshot();
         // Thread creation may have failed before one producer ran. Join before
@@ -1248,7 +1336,19 @@ bool Media::draw() {
         ++impl_->imageClearErrors;
         throw std::runtime_error(fog::constants::error::Stream::VideoBackgroundRenderingFailed);
     }
-    if (SDL_RenderCopy(impl_->renderer, impl_->texture, nullptr, &rect) != 0) {
+    int copied = 0, flushed = 0;
+#if SDL_VERSION_ATLEAST(2, 0, 8)
+    YuvConversionScope conversion(impl_->renderer, impl_->textureConversionMode);
+    if (!conversion.active()) {
+        ++impl_->imageCopyErrors;
+        throw std::runtime_error(fog::constants::error::Stream::VideoRenderingFailed);
+    }
+#endif
+    copied = SDL_RenderCopy(impl_->renderer, impl_->texture, nullptr, &rect);
+#if SDL_VERSION_ATLEAST(2, 0, 8)
+    flushed = conversion.finish();
+#endif
+    if (copied != 0 || flushed != 0) {
         ++impl_->imageCopyErrors;
         throw std::runtime_error(fog::constants::error::Stream::VideoRenderingFailed);
     }
@@ -1274,7 +1374,11 @@ void Media::presented() {
         impl_->presentedGeneration = generation;
         ++impl_->presentedFrames;
         impl_->imagePresentedAt = DecoderClock::now();
-        impl_->latency.presented(impl_->uploadedOrigin, metrics::steadyNowUs());
+        const auto nowUs = telemetryTimeUs(impl_->imagePresentedAt);
+        auto& origin = impl_->uploadedOrigin;
+        impl_->latency.presented(origin, nowUs);
+        origin.trace.presentedUs = nowUs;
+        impl_->frameTrace.presented(origin.trace);
         impl_->imagePresentedBlack = impl_->image.last.nearBlack();
         if (impl_->imagePresentedBlack) ++impl_->imagePresentedBlackFrames;
     }
@@ -1360,6 +1464,7 @@ mt::Snapshot Media::captureTelemetry(mt::Capture mask) const {
         }
         l.lateThresholdUs=last.lateThresholdUs;l.lateCount=last.lateCount;l.latePpm=last.latePpm;
         l.unavailableAge=last.unavailableAge;l.unavailableWait=last.unavailableWait;l.originMisses=m.originMisses.load();
+        l.frameTrace = m.frameTrace.snapshot();
     }
     value.captureCompletedAtUs=telemetryTimeUs();
     mt::sourceAge(value.video.source,value.captureCompletedAtUs);mt::sourceAge(value.audio.source,value.captureCompletedAtUs);

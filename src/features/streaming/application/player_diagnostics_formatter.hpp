@@ -17,6 +17,7 @@ struct OutputInput {
     std::uint64_t capturedAtMs=0;
     bool enabled=false,playStation=false;
     ::stream::telemetry::rumble::Snapshot rumble;
+    std::uint64_t frameTraceAfter=0;
 };
 struct PlayerValues {
     ::stream::telemetry::Snapshot transport;
@@ -45,8 +46,8 @@ public:
     std::size_t rawBytes()const noexcept override{return sizeof(*this);}
     std::size_t lineCount()const noexcept override{
         using P=PlayerDiagnosticPhase;
-        switch(phase_){case P::Protocol:return 6;case P::Final:return 11;case P::Closed:return 7+(input_.playStation&&!value_.reaperJoined?1:0);
-        case P::Periodic:return 8;case P::Metrics:return 6+(value_.periodicDetails?8:0)+(::fog::metrics::collects(::fog::metrics::DiagnosticClass::StageDistribution)?1:0);case P::SlowCycle:return 1;case P::DecodeError:return 4;
+        switch(phase_){case P::Protocol:return 6;case P::Final:return 11+traceCount();case P::Closed:return 7+(input_.playStation&&!value_.reaperJoined?1:0);
+        case P::Periodic:return 8;case P::Metrics:return 6+traceCount()+(value_.periodicDetails?8:0)+(::fog::metrics::collects(::fog::metrics::DiagnosticClass::StageDistribution)?1:0);case P::SlowCycle:return 1;case P::DecodeError:return 4;
         case P::Control:return 1;}return 1;
     }
     std::size_t maxOutputBytes()const noexcept override{
@@ -75,7 +76,7 @@ public:
             media(out,"Audio playback final: ",::fog::media::telemetry::Line::Audio);
             out.line("Input latency: "+::stream::telemetry::inputText(value_.transport));
             media(out,"Client latency: ",::fog::media::telemetry::Line::Latency);
-            input(out);stages(out,true);break;
+            input(out);stages(out,true);frameTraces(out);break;
         case P::Closed:
             transport(out,"Stream transport closed: ");network(out,n::Line::GapFinal);
             network(out,n::Line::DtlsFinal);network(out,n::Line::RtcpFinal);network(out,n::Line::IceFinal);
@@ -92,7 +93,7 @@ public:
             out.line(::stream::telemetry::playbackText(value_.playback));
             out.line("Input latency: "+::stream::telemetry::inputText(value_.transport));
             media(out,"Client latency: ",::fog::media::telemetry::Line::Latency);input(out);
-            out.line(::stream::telemetry::rumble::rumbleText(input_.rumble));stages(out);break;}
+            out.line(::stream::telemetry::rumble::rumbleText(input_.rumble));stages(out);frameTraces(out);break;}
         case P::SlowCycle:{
             const auto& c=value_.cycle;
             static constexpr const char* names[]={"pumpGapUs","previousPumpMeasuredUs","pumpMeasuredUs","transportUs","mediaBatchUs","prepareUs","decoderResetUs","videoDrained","videoBefore","videoAfter","drained"};
@@ -123,6 +124,19 @@ private:
     private:
         ::fog::RunLog::DeferredSink& sink_;std::uint64_t elapsed_;std::size_t written_=0;
     };
+    std::size_t traceCount() const {
+        return pendingFrameTraces(value_.media.latency.frameTrace, input_.frameTraceAfter);
+    }
+    void frameTraces(Writer& out) const {
+        const auto& trace = value_.media.latency.frameTrace;
+        const auto count = traceCount();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto sequence = trace.sequence - count + i + 1;
+            const auto missed = i == 0 ? sequence - 1 - input_.frameTraceAfter : 0;
+            out.line(formatFrameTrace(trace.events[(sequence - 1) % trace.events.size()],
+                                      value_.media.mediaInstance, sequence, missed));
+        }
+    }
     void periodic(Writer& out)const{
         namespace n=::stream::telemetry::network;
             const auto& p=value_.progress;

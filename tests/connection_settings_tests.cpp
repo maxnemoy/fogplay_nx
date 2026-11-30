@@ -1,4 +1,5 @@
 #include "features/settings/infrastructure/connection_settings_storage.hpp"
+#include "features/settings/infrastructure/game_provider_storage.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,14 @@ int main() {
     std::filesystem::create_directory(dir);
     const auto path = (dir/"connection-settings.json").string();
     try {
+        const auto providerPath = (dir / "game-provider.txt").string();
+        require(fog::settings::loadGameProvider(providerPath) == fog::ProviderId::Mts, "existing installations start with MTS");
+        fog::settings::saveGameProvider(providerPath, fog::ProviderId::FogHub);
+        require(fog::settings::loadGameProvider(providerPath) == fog::ProviderId::FogHub, "FogHub selection survives restart");
+        std::filesystem::rename(providerPath, providerPath + ".bak");
+        require(fog::settings::loadGameProvider(providerPath) == fog::ProviderId::FogHub, "recover interrupted preference write");
+        fog::settings::saveGameProvider(providerPath, fog::ProviderId::Mts);
+        require(fog::settings::loadGameProvider(providerPath) == fog::ProviderId::Mts, "switching back persists");
         require(loadSettings(path).mode == Mode::Normal, "missing settings preserve existing all policy");
         for (const auto mode : {Mode::Normal, Mode::Auto, Mode::Relay}) {
             saveSettings(path, {mode});

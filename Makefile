@@ -52,9 +52,9 @@ ifeq ($(filter $(MTS_MEDIA_WORKERS),0 1),)
 $(error Invalid MTS_MEDIA_WORKERS: $(MTS_MEDIA_WORKERS))
 endif
 CFLAGS += -DFOGPLAY_MTS_MEDIA_WORKERS=$(MTS_MEDIA_WORKERS)
-# Independent C1-C3 A/B switches. Control remains the verified media path.
+# Independent media-path switches; CPU reuse is covered by offline host variants.
 MEDIA_NV12 ?= 0
-MEDIA_CPU_POOL ?= 0
+MEDIA_CPU_POOL ?= 1
 MEDIA_TEXTURES ?= 1
 MEDIA_READY_DEPTH ?= 3
 ifeq ($(filter $(MEDIA_NV12),0 1),)

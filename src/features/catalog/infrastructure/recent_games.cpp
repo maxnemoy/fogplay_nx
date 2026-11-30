@@ -28,7 +28,7 @@ bool validGame(const RecentGame& game) {
     const auto parsed=std::from_chars(game.id.value.data(),game.id.value.data()+game.id.value.size(),numeric);
     const bool providerValid=game.id.provider!=ProviderId::Mts ||
         (parsed.ec==std::errc{} && parsed.ptr==game.id.value.data()+game.id.value.size() && numeric>0);
-    return validId && providerValid && validName(game.name) && (game.artwork.empty() || validArtworkUrl(game.artwork)) &&
+    return (game.id.provider == ProviderId::FogHub || game.id.provider == ProviderId::Mts) && validId && providerValid && validName(game.name) && (game.artwork.empty() || validArtworkUrl(game.artwork)) &&
         game.alternateArtwork.size() < maxArtworkCandidates &&
         (game.alternateArtwork.empty() || !game.artwork.empty()) &&
         std::all_of(game.alternateArtwork.begin(), game.alternateArtwork.end(), validArtworkUrl);
@@ -109,16 +109,25 @@ std::vector<std::string> RecentGame::artworkCandidates() const {
     return result;
 }
 Game RecentGame::catalogItem() const { return {id,name,{},{},artworkCandidates()}; }
+void RecentGames::replaceItems(std::vector<RecentGame> items) {
+    std::vector<RecentGame> mts, foghub;
+    for (const auto& game : items) {
+        (game.id.provider == ProviderId::FogHub ? foghub : mts).push_back(game);
+    }
+    mts_ = std::move(mts);
+    foghub_ = std::move(foghub);
+    items_ = std::move(items);
+}
 bool RecentGames::load() {
     try {
         recoverStorage(path_);
         bool missing = false;
         const auto bytes = readFile(path_, missing);
-        if (missing) { items_.clear(); error_.clear(); return true; }
+        if (missing) { replaceItems({}); error_.clear(); return true; }
         const auto data = Json::parse(bytes, nullptr, false);
         if (!data.is_object() || data.size() != 2 || !data.contains("version") ||
             !data.at("version").is_number_integer() || (data.at("version") != 1 && data.at("version") != 2) ||
-            !data.contains("games") || !data.at("games").is_array() || data.at("games").size() > Limit)
+            !data.contains("games") || !data.at("games").is_array() || data.at("games").size() > 2 * Limit)
             throw std::runtime_error(fog::constants::error::Catalog::InvalidRecentGamesFile);
         std::vector<RecentGame> next;
         std::set<EntityId> ids;
@@ -127,7 +136,12 @@ bool RecentGames::load() {
             if (!game || !ids.insert(game->id).second) throw std::runtime_error(fog::constants::error::Catalog::InvalidRecentGamesEntry);
             next.push_back(std::move(*game));
         }
-        items_ = std::move(next); error_.clear(); return true;
+        const auto fhCount = static_cast<std::size_t>(std::count_if(next.begin(), next.end(), [](const RecentGame& game) {
+            return game.id.provider == ProviderId::FogHub;
+        }));
+        if (fhCount > Limit || next.size() - fhCount > Limit)
+            throw std::runtime_error(fog::constants::error::Catalog::InvalidRecentGamesFile);
+        replaceItems(std::move(next)); error_.clear(); return true;
     } catch (...) { error_ = "Recent games unavailable; using this run's history"; return false; }
 }
 bool RecentGames::remember(const RecentGame& game) { return update(game) && save(); }
@@ -136,8 +150,11 @@ bool RecentGames::update(const RecentGame& game) {
     auto next = items_;
     next.erase(std::remove_if(next.begin(), next.end(), [&](const RecentGame& item) { return item.id == game.id; }), next.end());
     next.insert(next.begin(), game);
-    if (next.size() > Limit) next.resize(Limit);
-    items_ = std::move(next);
+    std::size_t count = 0;
+    next.erase(std::remove_if(next.begin(), next.end(), [&](const RecentGame& item) {
+        return item.id.provider == game.id.provider && ++count > Limit;
+    }), next.end());
+    replaceItems(std::move(next));
     error_.clear();
     return true;
 }

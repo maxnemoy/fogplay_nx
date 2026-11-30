@@ -140,6 +140,18 @@ int main(int argc,char** argv) {
             if(IMG_SavePNG(surface,(path+"/genres-xbox.png").c_str())!=0) throw std::runtime_error(IMG_GetError());
             ui.setXboxLayout(false);
 
+            const bool showPlayStation = chrome.showPlayStation;
+            chrome.showPlayStation = false;
+            chrome.alternateBrand = "FOGPLAY NX";
+            settings.push_back({"Подключение","Обычный","Выбор пути: обычный, авто или через TURN"});
+            settings.push_back({"Вибрация","Баланс","Интенсивность вибрации контроллера"});
+            settings.push_back({uiText::Settings::GameProvider,"FogHub",uiText::Settings::GameProviderDescription});
+            ui.frame(chrome); ui.settings(settings,6);
+            SDL_RenderPresent(renderer);
+            if(IMG_SavePNG(surface,(path+"/settings-provider.png").c_str())!=0) throw std::runtime_error(IMG_GetError());
+            chrome.showPlayStation = showPlayStation;
+            chrome.alternateBrand.clear();
+
             ui.frame(chrome); ui.dialog({"Подтвердите аренду","ДЕМО ВЁРСТКИ. Это окно не создаёт аренду и не списывает деньги.\n\nПроверьте компьютер и почасовой тариф перед продолжением.\n\nДлинные тексты ограничиваются размером окна и не перекрывают кнопки.","A Создать заказ","B Отмена",true,false,nullptr});
             SDL_RenderPresent(renderer);
             if(IMG_SavePNG(surface,(path+"/checkout.png").c_str())!=0) throw std::runtime_error(IMG_GetError());

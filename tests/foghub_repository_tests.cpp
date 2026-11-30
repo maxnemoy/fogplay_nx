@@ -343,52 +343,10 @@ void resizedPages() {
     s.web.responses.push_back({"/game/list?page=2&per-page=24",html(last)});
     error(RepositoryErrorKind::InvalidResponse,[&]{s.catalog.games({"",2,16,0});});
 }
-void curatedComputers() {
-    Setup s;
-    auto second=fixture("computer-preview-card-excerpt.html");
-    replace(second,"id=1838","id=1836"); replace(second,"id=1838","id=1836");
-    // All identity-bearing text on the page must agree with the selected card.
-    replace(second,"f4bX8","f4bX10"); replace(second,"f4bX8","f4bX10");
-    auto first=fixture("computer-preview-card-excerpt.html");
-    // A bonus inside the first price link must not abort the entire FH section.
-    replace(first,"Играть FH 25₽",
-        "<small>Играть FH</small> 25₽ <span class='badge bg-success me-1 text-decoration-none' "
-        "title='Сыгранное время в FH возвращается бонусами — на них можно бесплатно играть у того же мерчанта'>+5%</span>");
-    s.web.responses.push_back({"/pc/preview?id=1838",html(first)});
-    s.web.responses.push_back({"/pc/preview?id=1836",html(second)});
-    const std::vector<std::pair<std::string,std::string>> added{
-        {"1233","10623X9"},{"1232","10623X2"},{"1231","10623X3"},
-        {"1235","10623X7"},{"1237","10623X10"},{"1230","10623X4"},{"193","fixture193"}};
-    for (const auto& [id,name] : added) {
-        auto page=fixture("computer-preview-card-excerpt.html");
-        page=std::regex_replace(page,std::regex("1838"),id);
-        page=std::regex_replace(page,std::regex("f4bX8"),name);
-        s.web.responses.push_back({"/pc/preview?id="+id,html(page)});
-    }
-    unsigned updates=0;
-    const auto cards=s.catalog.playStationComputers([&](const std::vector<Computer>& rows) {
-        ++updates; assert(rows.size()==updates);
-    });
-    assert(cards.size()==9 && cards[0].id.value=="1838" && cards[1].id.value=="1836" && updates==9);
-    for (std::size_t i=0;i<added.size();++i)
-        assert(cards[i+2].id.value==added[i].first && cards[i+2].name==added[i].second);
-    for(const auto& card:cards) assert(card.launchable && card.hourlyPrice && card.hourlyPrice->minorUnits==2500);
-    assert(s.web.posts==0);
-    Setup cancelled;
-    error(RepositoryErrorKind::Unavailable,[&]{cancelled.catalog.playStationComputers({},[]{return true;});});
-    assert(cancelled.web.gets==0);
-    Setup busy;
-    auto offline=fixture("computer-preview-card-excerpt.html"); replace(offline,"Онлайн","Занят");
-    busy.web.responses.push_back({"/pc/preview?id=1838",html(offline)});
-    busy.web.responses.push_back({"/pc/preview?id=1836",html(second)});
-    for (const auto& [id,name] : added) {
-        auto page=fixture("computer-preview-card-excerpt.html");
-        page=std::regex_replace(page,std::regex("1838"),id);
-        page=std::regex_replace(page,std::regex("f4bX8"),name);
-        busy.web.responses.push_back({"/pc/preview?id="+id,html(page)});
-    }
-    const auto unavailable=busy.catalog.playStationComputers();
-    assert(!unavailable[0].launchable && unavailable[0].availability==Availability::Busy && unavailable[1].launchable);
+void noFogHubPlayStationComputers() {
+    Setup legacy;
+    assert(legacy.catalog.playStationComputers().empty());
+    assert(legacy.web.gets == 0 && legacy.web.posts == 0);
 }
 void publicCatalogWithoutAccountStorage() {
     // The production composition must not construct FileCookieStore("") merely
@@ -399,69 +357,160 @@ void publicCatalogWithoutAccountStorage() {
     first->cancel();
     second->cancel();
 }
-void isolatedFeaturedCardFailures() {
-    const std::vector<std::string> ids{"1838","1836","1233","1232","1231","1235","1237","1230","193"};
-    for (const auto invalid : {0U,3U,9U}) {
-        Setup s;
-        std::vector<std::size_t> sizes;
-        for (std::size_t i=0;i<ids.size();++i) {
-            auto page=std::regex_replace(fixture("computer-preview-card-excerpt.html"),std::regex("1838"),ids[i]);
-            // A mismatched action must reject the entire card, even when
-            // other cards remain usable. The bad card is never launchable.
-            if (invalid==9 || i==invalid) replace(page,"/pc/play?id="+ids[i],"/pc/play?id=999999");
-            sizes.push_back(page.size());
-            s.web.responses.push_back({"/pc/preview?id="+ids[i],html(page)});
-        }
-        unsigned updates=0;
-        const auto progress=[&](const std::vector<Computer>& rows) {
-            ++updates; assert(rows.size()==updates);
-            for (const auto& card:rows) assert(invalid==9 || card.id.value!=ids[invalid]);
-        };
-        if (invalid==9) error(RepositoryErrorKind::InvalidResponse,[&]{s.catalog.playStationComputers(progress);});
-        else {
-            const auto cards=s.catalog.playStationComputers(progress);
-            assert(cards.size()==8 && updates==8);
-            for (const auto& card:cards) assert(card.launchable && card.id.value!=ids[invalid] && card.hourlyPrice->minorUnits==2500);
-            assert(cards.front().id.value==(invalid==0 ? ids[1] : ids[0]) && cards.back().id.value==ids.back());
-        }
-        assert(s.web.gets==9 && s.web.responses.empty() && s.web.posts==0);
-        assert(s.diagnostics.size()==(invalid==9 ? 9U : 1U));
-        for (std::size_t i=0;i<s.diagnostics.size();++i) {
-            const auto card=invalid==9 ? i : invalid;
-            assert(s.diagnostics[i]=="FogHub featured catalog: card-skipped id="+ids[card]+
-                " reason=invalid-response stage=play bytes="+std::to_string(sizes[card]));
-        }
+using Json = nlohmann::json;
+
+struct GamerTransport final : WebTransport {
+    struct Expected {
+        std::string path;
+        std::optional<Json> post;
+        std::string token;
+        WebResponse response;
+    };
+    std::deque<Expected> responses;
+
+    bool usesGamerApi() const noexcept override { return true; }
+    WebResponse gamerRequest(const std::string& path, const std::string* body, const std::string& bearer) override {
+        assert(!responses.empty());
+        auto expected = std::move(responses.front());
+        responses.pop_front();
+        assert(path == expected.path && bearer == expected.token);
+        assert((body ? std::optional<Json>(Json::parse(*body)) : std::nullopt) == expected.post);
+        return expected.response;
     }
-    {
-        // A 200 HTML page that is not a PC page (bot check, maintenance)
-        // fails before the card: logged as such, without its content.
-        Setup s;
-        const std::string challenge="<html><head><title>Checking your browser secret</title></head><body><main>wait</main></body></html>";
-        s.web.responses.push_back({"/pc/preview?id=1838",html(challenge)});
-        for (std::size_t i=1;i<ids.size();++i)
-            s.web.responses.push_back({"/pc/preview?id="+ids[i],html(std::regex_replace(fixture("computer-preview-card-excerpt.html"),std::regex("1838"),ids[i]))});
-        assert(s.catalog.playStationComputers().size()==8 && s.diagnostics.size()==1);
-        const auto& line=s.diagnostics.front();
-        assert(line.rfind("FogHub featured catalog: card-skipped id=1838 reason=invalid-response stage=",0)==0);
-        assert(line.find("stage=play")==std::string::npos && line.find("stage=value")==std::string::npos);
-        assert(line.find(" bytes="+std::to_string(challenge.size()))!=std::string::npos);
-        assert(line.find("secret")==std::string::npos && line.find("Checking")==std::string::npos);
+    WebResponse get(const std::string&) override { assert(false); return {}; }
+    WebResponse submitLogin(const Query&) override { assert(false); return {}; }
+    std::vector<std::string> cookies() override { assert(false); return {}; }
+    void restoreCookies(const std::vector<std::string>&) override { assert(false); }
+    void clearCookies() override { assert(false); }
+    void cancel() noexcept override {}
+    void expect(const std::string& path, const Json& response, long status = 200,
+        const std::string& token = {}, std::optional<Json> post = {}) {
+        responses.push_back({path, std::move(post), token, {status, response.dump(), {}, "application/json; charset=UTF-8"}});
     }
-    Setup outage;
-    outage.web.responses.push_back({"/pc/preview?id=1838",{503,"untrusted response secret",{},"text/html"}});
-    error(RepositoryErrorKind::Unavailable,[&]{outage.catalog.playStationComputers();});
-    assert(outage.web.gets==1 && outage.diagnostics.empty()); // Whole-provider/network failures still propagate.
-    Setup progressFailure;
-    progressFailure.web.responses.push_back({"/pc/preview?id=1838",html(fixture("computer-preview-card-excerpt.html"))});
-    error(RepositoryErrorKind::InvalidResponse,[&]{progressFailure.catalog.playStationComputers([](const auto&) {
-        throw RepositoryError(RepositoryErrorKind::InvalidResponse,"synthetic progress consumer failure");
-    });});
-    assert(progressFailure.web.gets==1 && progressFailure.diagnostics.empty());
-    Setup cancelled;
-    cancelled.web.responses.push_back({"/pc/preview?id=1838",html("unverified card")});
-    unsigned checks=0;
-    error(RepositoryErrorKind::Unavailable,[&]{cancelled.catalog.playStationComputers({},[&]{return ++checks==2;});});
-    assert(cancelled.web.gets==1 && cancelled.diagnostics.empty());
+};
+struct GamerSetup {
+    GamerTransport web;
+    MemoryStore store;
+    Session session{web, store};
+    Auth auth{session};
+    Account account{session};
+    Catalog catalog{session};
+
+    static Json user(int id = 41) {
+        return {{"id", id}, {"login", "fixture-user"}, {"balance", 12345}};
+    }
+    static Json me(int id = 41) { return {{"result", "success"}, {"user", user(id)}}; }
+    static Json loginResponse() {
+        return {{"result", "success"}, {"user", user()}, {"token", "fixture-token"}, {"token_type", "Bearer"}};
+    }
+    static Json loginBody() { return {{"login", "fixture-user"}, {"password", "fixture-password"}}; }
+    void expectMe(const Json& response = me()) { web.expect("/gamer/user/me", response, 200, "fixture-token"); }
+    void login() {
+        web.expect("/gamer/user/login", loginResponse(), 200, {}, loginBody());
+        expectMe();
+        assert(auth.begin({"fixture-user", "fixture-password"}).step == AuthStep::Success);
+    }
+};
+Json gamerList(Json items, int total, int pages, int page, int size) {
+    return {{"items", std::move(items)}, {"_meta", {{"totalCount", total}, {"pageCount", pages},
+        {"currentPage", page}, {"perPage", size}}}};
+}
+void gamerAuthentication() {
+    GamerSetup first;
+    first.store.saved = SavedCookies{"login:fixture-user", {"legacy-cookie"}};
+    assert(!first.auth.restore().restored && first.store.saved && first.web.responses.empty());
+
+    first.login();
+    const auto saved = first.store.saved;
+    assert(saved && saved->account == "login:fixture-user" && saved->bearerToken == "fixture-token" && saved->cookies.empty());
+    assert(first.auth.auth().account == AccountId({ProviderId::FogHub, "login:fixture-user"}));
+    first.expectMe();
+    assert(first.account.profile().balance->minorUnits == 12345);
+
+    GamerSetup restore;
+    restore.store.saved = saved;
+    restore.expectMe();
+    assert(restore.auth.restore().restored && restore.store.saves == 0);
+    restore.expectMe(GamerSetup::me(42));
+    error(RepositoryErrorKind::NotAuthenticated, [&] { restore.account.profile(); });
+    assert(!restore.auth.authenticated() && !restore.store.saved && restore.web.responses.empty());
+
+    GamerSetup mismatch;
+    mismatch.web.expect("/gamer/user/login", GamerSetup::loginResponse(), 200, {}, GamerSetup::loginBody());
+    mismatch.expectMe(GamerSetup::me(99));
+    error(RepositoryErrorKind::NotAuthenticated, [&] { mismatch.auth.begin({"fixture-user", "fixture-password"}); });
+    assert(!mismatch.auth.authenticated() && !mismatch.store.saved);
+
+    GamerSetup second;
+    const Json challenge{{"result", "2fa_required"}, {"requires_2fa", true}, {"two_factor_token", "challenge"}, {"expires_in", 300}};
+    second.web.expect("/gamer/user/login", challenge, 200, {}, GamerSetup::loginBody());
+    assert(second.auth.begin({"fixture-user", "fixture-password"}).step == AuthStep::Otp);
+    assert(!second.auth.authenticated() && !second.store.saved);
+    second.web.expect("/gamer/user/login-2fa", {{"message", "fixture-password"}}, 401, {},
+        Json{{"two_factor_token", "challenge"}, {"code", "000000"}});
+    error(RepositoryErrorKind::InvalidRequest, [&] { second.auth.answer({AuthStep::Otp, "000000"}); });
+    second.web.expect("/gamer/user/login-2fa", GamerSetup::loginResponse(), 200, {},
+        Json{{"two_factor_token", "challenge"}, {"code", "012345"}});
+    second.expectMe();
+    assert(second.auth.answer({AuthStep::Otp, "012345"}).step == AuthStep::Success);
+    assert(second.store.saved->bearerToken == "fixture-token" && second.web.responses.empty());
+
+    GamerSetup exhausted;
+    exhausted.web.expect("/gamer/user/login", challenge, 200, {}, GamerSetup::loginBody());
+    assert(exhausted.auth.begin({"fixture-user", "fixture-password"}).step == AuthStep::Otp);
+    exhausted.web.expect("/gamer/user/login-2fa", {{"message", "locked"}}, 429, {},
+        Json{{"two_factor_token", "challenge"}, {"code", "000000"}});
+    assert(exhausted.auth.answer({AuthStep::Otp, "000000"}).step == AuthStep::Restart);
+    assert(exhausted.auth.answer({AuthStep::Otp, "000000"}).step == AuthStep::Restart);
+    assert(exhausted.web.responses.empty() && !exhausted.store.saved);
+}
+void gamerCatalogAndHistory() {
+    GamerSetup s;
+    const std::string header = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/"
+        "3932890/e1367f10d469137a2ced522b642a9b1ee10450da/header.jpg";
+    const std::string capsule = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/"
+        "3932890/2c6e1e35562ccc39bb34436d2ea1064710691d9d/capsule_231x87.jpg";
+    const Json game{{"id", 1000}, {"name", "Example"}, {"description", "Example description"},
+        {"url_capsule_image", capsule + "?t=1770712130"}, {"url_image", header + "?t=1770712130"}};
+    s.web.expect("/gamer/game?page=1&per-page=2&name=C%2B%2B", gamerList(Json::array({game}), 1, 1, 1, 2));
+    const auto games = s.catalog.games({"C++", 1, 2, 0}).items;
+    assert(games.size() == 1 && games.front().id.provider == ProviderId::FogHub);
+    assert(games.front().artworkUrls == (std::vector<std::string>{header, capsule}));
+    s.web.expect("/gamer/game?page=2&per-page=2", gamerList(Json::array({game}), 1, 1, 1, 2));
+    assert(s.catalog.games({"", 2, 2, 0}).items.empty());
+    s.web.expect("/gamer/game/view?id=1001", {{"result", "success"}, {"game", game}});
+    error(RepositoryErrorKind::InvalidResponse, [&] { s.catalog.game({ProviderId::FogHub, "1001"}); });
+
+    const Json online{{"id", 41}, {"name", "Example machine"}, {"price", 2545}, {"status", 1}, {"ping", 12}, {"ram", 16}};
+    auto busy = online;
+    busy["id"] = 42;
+    busy["status"] = 5;
+    s.web.expect("/gamer/pc?page=1&per-page=2&gameId=1000", gamerList(Json::array({online, busy}), 2, 1, 1, 2));
+    const auto computers = s.catalog.computers({games.front().id, 1, 2, false}).items;
+    assert(computers.size() == 2 && computers.front().launchable && computers.front().providerPingMs == 12);
+    assert(computers.front().hourlyPrice->minorUnits == 2545 && computers.front().price == "25.45");
+    assert(computers.back().availability == Availability::Busy && !computers.back().launchable);
+    s.web.expect("/gamer/pc/view?id=41", {{"result", "success"}, {"pc", online}, {"can_play", false}});
+    assert(s.catalog.computer(computers.front().id)->launchable);
+    assert(s.catalog.playStationComputers().empty());
+
+    s.login();
+    s.web.expect("/gamer/pc/view?id=41", {{"result", "success"}, {"pc", online}, {"can_play", false}}, 200, "fixture-token");
+    assert(!s.catalog.computer(computers.front().id)->launchable);
+    s.expectMe();
+    const Json item{{"id", 123}, {"pc_id", 41}, {"status", 2}, {"pc_name", "Example machine"},
+        {"date_start", "29.02.2028 23:58:00"}, {"date_end", "01.03.2028 00:04:00"}, {"duration", 360}, {"income_gamer", 5}};
+    s.web.expect("/gamer/session?page=1&per-page=100", gamerList(Json::array({item}), 1, 1, 1, 100), 200, "fixture-token");
+    const auto history = s.account.history();
+    assert(history.size() == 1 && history.front().id.value == "123" && history.front().computerId.value == "41");
+    assert(history.front().status == HistoryStatus::Finished && history.front().durationMinutes == "6");
+    assert(history.front().total->minorUnits == 5 && history.front().amount == "0.05");
+    s.web.expect("/gamer/session?page=1&per-page=100&status=1",
+        gamerList(Json::array({item}), 1, 1, 1, 100), 200, "fixture-token");
+    error(RepositoryErrorKind::InvalidResponse, [&] { s.session.gamerSessions(true); });
+    s.web.expect("/gamer/session?page=1&per-page=100", {{"message", "expired"}}, 401, "fixture-token");
+    error(RepositoryErrorKind::NotAuthenticated, [&] { s.session.gamerSessions(); });
+    assert(!s.auth.authenticated() && !s.store.saved && s.web.responses.empty());
 }
 void authenticationPageDiagnostics() {
     for (bool accountStage : {false, true}) {
@@ -487,4 +536,4 @@ void authenticationPageDiagnostics() {
     assert(!expired.auth.authenticated() && expired.web.jar.empty());
 }
 }
-int main(){loginAndProfile();restoreAndFailures();securityAndStorage();historyAndAmounts();optionalBalanceAndPrecision();groupedBalanceAmounts();catalogs();pagedHistory();resizedPages();curatedComputers();publicCatalogWithoutAccountStorage();isolatedFeaturedCardFailures();authenticationPageDiagnostics();std::cout<<"FogHub repository tests passed\n";}
+int main(){loginAndProfile();restoreAndFailures();securityAndStorage();historyAndAmounts();optionalBalanceAndPrecision();groupedBalanceAmounts();catalogs();pagedHistory();resizedPages();noFogHubPlayStationComputers();publicCatalogWithoutAccountStorage();gamerAuthentication();gamerCatalogAndHistory();authenticationPageDiagnostics();std::cout<<"FogHub repository tests passed\n";}

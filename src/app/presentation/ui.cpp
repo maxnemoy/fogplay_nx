@@ -150,10 +150,10 @@ struct Ui::Impl {
     Chrome chrome;
     bool xboxLayout=false;
     SDL_Texture* background=nullptr;
-    std::array<SDL_Texture*,6> branding{}; // Logo, search, games, PlayStation, history, settings.
+    std::array<SDL_Texture*,7> branding{}; // Logo, search, games, PlayStation, VK Play, history, settings.
     void loadBranding() {
 const std::string root=constants::ui::Static::Directory;
-        const char* files[]{constants::ui::Static::Logo,constants::ui::Static::Search,constants::ui::Static::Games,constants::ui::Static::PlayStation,constants::ui::Static::History,constants::ui::Static::Settings};
+        const char* files[]{constants::ui::Static::Logo,constants::ui::Static::Search,constants::ui::Static::Games,constants::ui::Static::PlayStation,constants::ui::Static::VkPlay,constants::ui::Static::History,constants::ui::Static::Settings};
         for(std::size_t i=0;i<branding.size();++i) {
             branding[i]=IMG_LoadTexture(renderer,(root+files[i]).c_str());
             if(branding[i]) SDL_SetTextureBlendMode(branding[i],SDL_BLENDMODE_BLEND);
@@ -273,11 +273,12 @@ void Ui::frame(const Chrome& chrome) {
     fill(r,{0,0,rail,Height},{27,30,56,230}); fill(r,{rail-1,0,1,Height},{97,81,132,90});
     roundRect(r,{30,27,28,28},14,Cyan); roundRect(r,{37,30,14,14},7,White); roundRect(r,{34,44,20,10},5,White);
     if(chrome.sidebarExpanded) text(chrome.account,20,68,190,Muted,false,2);
-    const std::string names[]{uiText::Search::Menu,uiText::Catalog::Menu,"PlayStation",uiText::Profile::HistoryMenu,uiText::Settings::Menu};
-    const Section sections[]{Section::Search,Section::Games,Section::PlayStation,Section::History,Section::Settings};
-    const int types[]{0,1,1,3,4};
-    for(int i=0;i<5;++i) {
-        const int y=i==4?573:180+i*73;
+    const std::string names[]{uiText::Search::Menu,uiText::Catalog::Menu,"PlayStation","VK Play",uiText::Profile::HistoryMenu,uiText::Settings::Menu};
+    const Section sections[]{Section::Search,Section::Games,Section::PlayStation,Section::VkPlay,Section::History,Section::Settings};
+    const int types[]{0,1,1,1,3,4};
+    for(int i=0;i<6;++i) {
+        if (i == 2 && !chrome.showPlayStation) continue;
+        const int y = i == 5 ? 573 : 168 + (i - (!chrome.showPlayStation && i > 2 ? 1 : 0))*70;
         const bool selected=chrome.section==sections[i] || (i==1 && chrome.section==Section::Computers);
         if(selected) {
             roundRect(r,{12,y-24,rail-24,50},10,chrome.sidebarFocused?SDL_Color{89,86,133,255}:SDL_Color{54,51,88,255});
@@ -289,7 +290,8 @@ void Ui::frame(const Chrome& chrome) {
     }
     const auto area=content();
     const int logoX=area.x+area.w-151;
-    if(impl_->branding[0]) image(impl_->branding[0],{logoX,27,151,38});
+    if (!chrome.alternateBrand.empty()) text(chrome.alternateBrand,logoX,33,151,White);
+    else if(impl_->branding[0]) image(impl_->branding[0],{logoX,27,151,38});
     else text(fog::constants::ui::Common::BrandCaption,logoX,27,151,White,false,2);
     text(chrome.title,area.x,27,area.w-175,White,true);
     text(chrome.subtitle,area.x,77,area.w-80,Muted);
@@ -447,11 +449,15 @@ int Ui::gameDetail(const GameDetail& detail,int focus) {
         roundRect(impl_->renderer,{x,116,width,32},8,{15,82,130,255}); text(label,x+11,117,width-22,White); x+=width+10;
     }
     text(detail.description,a.x,166,a.w-20,White,false,2);
-    const SDL_Rect toggle{a.x,239,332,46}; panel(toggle,focus==0);
-    roundRect(impl_->renderer,{a.x+13,251,43,22},11,detail.ownSteamAccount?Green:SDL_Color{94,94,118,255});
-    roundRect(impl_->renderer,{a.x+(detail.ownSteamAccount?36:16),254,16,16},8,White);
-    text(uiText::Profile::OwnSteamAccount,a.x+69,246,247,White);
-    text(detail.rating.empty()?"":uiText::Catalog::RatingPrefix+detail.rating,a.x+359,248,a.w-360,Muted);
+    if (detail.showSteamAccount) {
+        const SDL_Rect toggle{a.x,239,332,46}; panel(toggle,focus==0);
+        roundRect(impl_->renderer,{a.x+13,251,43,22},11,detail.ownSteamAccount?Green:SDL_Color{94,94,118,255});
+        roundRect(impl_->renderer,{a.x+(detail.ownSteamAccount?36:16),254,16,16},8,White);
+        text(uiText::Profile::OwnSteamAccount,a.x+69,246,247,White);
+    }
+    const int ratingOffset = detail.showSteamAccount ? 359 : 0;
+    if (!detail.rating.empty())
+        text(uiText::Catalog::RatingPrefix+detail.rating,a.x+ratingOffset,248,a.w-ratingOffset,Muted);
     if(detail.choices.empty()) return 300;
     text(uiText::Server::AutoSelection,a.x,300,a.w,White,true);
     const int width=(a.w-36)/3;
@@ -484,13 +490,15 @@ void Ui::history(const std::vector<HistoryCard>& cards,std::size_t selected,std:
 }
 void Ui::settings(const std::vector<SettingCard>& cards,std::size_t selected) {
     const auto a=content(); const int width=(a.w-18)/2;
-    for(std::size_t i=0;i<cards.size() && i<6;++i) {
-        const int x=a.x+static_cast<int>(i%2)*(width+18),y=154+static_cast<int>(i/2)*160;
-        const auto& c=cards[i]; panel({x,y,width,146},i==selected);
-        text(c.title,x+20,y+15,width-40,White);
+    const bool compact = cards.size() > 6;
+    const int rowHeight = compact ? 125 : 160;
+    for(std::size_t i=0;i<cards.size() && i<8;++i) {
+        const int x=a.x+static_cast<int>(i%2)*(width+18),y=(compact ? 133 : 154)+static_cast<int>(i/2)*rowHeight;
+        const auto& c=cards[i]; panel({x,y,width,rowHeight-(compact ? 9 : 14)},i==selected);
+        text(c.title,x+20,y+(compact ? 9 : 15),width-40,White);
         int valueX=x+20;
         if(c.checked.has_value()) {
-            const SDL_Rect checkbox{x+20,y+50,26,26};
+            const SDL_Rect checkbox{x+20,y+(compact ? 40 : 50),26,26};
             roundRect(impl_->renderer,checkbox,5,*c.checked?Cyan:Muted);
             roundRect(impl_->renderer,inset(checkbox,2),3,*c.checked?Cyan:Card);
             if(*c.checked) {
@@ -502,8 +510,9 @@ void Ui::settings(const std::vector<SettingCard>& cards,std::size_t selected) {
             }
             valueX+=38;
         }
-        text(c.value,valueX,y+48,x+width-20-valueX,Cyan);
-        text(c.description,x+20,y+83,width-40,Muted,false,2);
+        text(c.value,valueX,y+(compact ? 38 : 48),x+width-20-valueX,Cyan);
+        if (compact) impl_->compactText(c.description,x+20,y+67,width-40,Muted);
+        else text(c.description,x+20,y+83,width-40,Muted,false,2);
     }
 }
 void Ui::dialog(const Dialog& dialog) {

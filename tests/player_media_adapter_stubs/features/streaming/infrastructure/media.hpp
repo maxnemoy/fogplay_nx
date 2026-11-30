@@ -51,7 +51,12 @@ public:
     std::uint64_t workerVideoGeneration()const{return 7;}
     WorkerVideoLoad workerVideoLoad()const{return {100,200,7};}
     void resetVideoDecoder(){++playerMediaAdapter.resets;if(playerMediaAdapter.resetFailure)throw VideoDecodeError(-11,false,"reset");}
-    void video(const std::byte*,std::size_t,std::uint64_t first,std::uint64_t enqueue){++playerMediaAdapter.videos;playerMediaAdapter.firstMs=first;playerMediaAdapter.enqueueMs=enqueue;if(playerMediaAdapter.videoFailure)throw VideoDecodeError(-12,true,"video");}
+    void video(const ::stream::Packet& packet){
+        ++playerMediaAdapter.videos;
+        playerMediaAdapter.firstMs = packet.firstPacketMs;
+        playerMediaAdapter.enqueueMs = packet.enqueueMs;
+        if (playerMediaAdapter.videoFailure) throw VideoDecodeError(-12, true, "video");
+    }
     void audio(const std::byte*,std::size_t,std::uint64_t enqueue){++playerMediaAdapter.audios;playerMediaAdapter.enqueueMs=enqueue;}
     void checkAudioRecovery()const{}
     bool preparePresentation(std::chrono::steady_clock::time_point slot){playerMediaAdapter.slot=slot;if(playerMediaAdapter.prepareFailure)throw VideoDecodeError(-13,true,"prepare");return playerMediaAdapter.prepare;}

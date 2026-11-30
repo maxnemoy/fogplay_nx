@@ -12,6 +12,7 @@ const char* form=nullptr;
 curl_off_t formSize=0;
 std::map<CURLoption,long> options;
 unsigned performed=0;
+CURLcode performResult=CURLE_OPERATION_TIMEDOUT;
 }
 extern "C" CURLcode __real_curl_easy_setopt(CURL*,CURLoption,...);
 extern "C" CURLcode __wrap_curl_easy_setopt(CURL* handle,CURLoption option,...) {
@@ -52,11 +53,16 @@ extern "C" CURLcode __wrap_curl_easy_perform(CURL*) {
     assert(options.at(CURLOPT_SSL_VERIFYPEER)==1 && options.at(CURLOPT_SSL_VERIFYHOST)==2 &&
         options.at(CURLOPT_FOLLOWLOCATION)==0 && options.at(CURLOPT_MAXREDIRS)==0);
     capturedForm=form ? std::string(form,static_cast<std::size_t>(formSize)) : "";
-    return CURLE_OPERATION_TIMEDOUT;
+    return performResult;
 }
 template<class F> void rejects(TransportFailure expected,F&& action) {
     bool rejected=false;
-    try { action(); } catch (const TransportError& error) { rejected=true; assert(error.kind()==expected); }
+    try { action(); } catch (const TransportError& error) {
+        rejected=true;
+        if (error.kind()!=expected) std::cerr << "transport mismatch expected=" << static_cast<int>(expected) <<
+            " actual=" << static_cast<int>(error.kind()) << " curl=" << performResult << '\n';
+        assert(error.kind()==expected);
+    }
     assert(rejected);
 }
 int main() {
@@ -100,9 +106,19 @@ int main() {
     assert(performed==posts);
     rejects(TransportFailure::Network,[&]{transport->closeRental("9000042");});
     assert(performed==posts+1 && url=="https://foghub.ru/session/close?id=9000042" && method=="GET" && capturedForm.empty());
-    rejects(TransportFailure::InvalidRequest,[&]{transport->closeRental("9000042");});
     rejects(TransportFailure::InvalidRequest,[&]{transport->closeRental("9000042&other=1");});
     assert(performed==posts+1);
+    for (const auto result : {CURLE_COULDNT_RESOLVE_PROXY,CURLE_COULDNT_RESOLVE_HOST,
+            CURLE_COULDNT_CONNECT,CURLE_SSL_CONNECT_ERROR}) {
+        performResult=result;
+        rejects(TransportFailure::NotSubmitted,[&]{transport->closeRental("9000042");});
+        rejects(TransportFailure::NotSubmitted,[&]{transport->get("/session/list");});
+    }
+    for (const auto result : {CURLE_OPERATION_TIMEDOUT,CURLE_RECV_ERROR,CURLE_SEND_ERROR,CURLE_GOT_NOTHING}) {
+        performResult=result;
+        rejects(TransportFailure::Network,[&]{transport->closeRental("9000042");});
+    }
+    performResult=CURLE_OPERATION_TIMEDOUT;
     const auto reviewStart=performed;
     rejects(TransportFailure::Network,[&]{transport->get("/session/review?id=9000042");});
     assert(performed==reviewStart+1 && url=="https://foghub.ru/session/review?id=9000042" && method=="GET");

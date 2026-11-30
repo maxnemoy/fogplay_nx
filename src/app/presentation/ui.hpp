@@ -13,7 +13,7 @@ namespace fog::ui {
 inline constexpr std::size_t HistoryColumns = 4;
 constexpr int Width = 1280;
 constexpr int Height = 720;
-enum class Section { Search, Games, Computers, History, Settings, PlayStation };
+enum class Section { Search, Games, Computers, History, Settings, PlayStation, VkPlay };
 struct Chrome {
     Section section = Section::Games;
     bool sidebarExpanded = false;
@@ -22,6 +22,8 @@ struct Chrome {
     std::string title = uiText::Catalog::Title;
     std::string subtitle;
     std::string hints = uiText::Catalog::DefaultHints;
+    bool showPlayStation = true;
+    std::string alternateBrand{};
 };
 struct GameCard {
     std::string name, price, note;
@@ -38,6 +40,7 @@ struct GameDetail {
     std::vector<std::string> genres;
     bool ownSteamAccount = false;
     std::vector<AutoChoice> choices;
+    bool showSteamAccount = true;
 };
 struct HistoryCard { std::string name, start, end, duration, amount, note; };
 struct SettingCard { std::string title, value, description; std::optional<bool> checked = {}; };

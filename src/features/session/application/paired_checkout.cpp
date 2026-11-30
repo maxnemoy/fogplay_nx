@@ -153,6 +153,13 @@ PairedCheckoutResult PairedCheckoutGuard::stopKnown() {
             }
             return true;
         }); }
+        catch (const RepositoryError& error) {
+            commandFailed = true;
+            if (error.kind() == RepositoryErrorKind::NotSubmitted) {
+                record_.stopAttempted = false;
+                try { persist(); } catch (...) { storageFailed = true; }
+            }
+        }
         catch (...) { commandFailed = true; }
         if (storageFailed) { try { persist(); } catch (...) {} }
         // An ACK, a timeout, and an absent row cannot establish termination.
@@ -173,13 +180,16 @@ PairedCheckoutResult PairedCheckoutGuard::failPaid(const char* message) {
 }
 PairedCheckoutResult PairedCheckoutGuard::cancelUnsubmitted() {
     pairing_.cancelAndJoin();
+    const auto preparationError = result_.preparationError;
     // Only a live stack with explicit pre-dispatch evidence may clear this.
     try { journal_->clear(); }
     catch (...) { return recovery("Submission was cancelled before the paid request; journal cleanup failed"); }
     pending_ = false;
     record_ = {};
     result_ = {};
-    result_.message = "Rental submission cancelled before the paid request";
+    result_.preparationError = preparationError;
+    result_.message = preparationError ? "Rental submission failed before the paid request" :
+        "Rental submission cancelled before the paid request";
     return result_;
 }
 PairedCheckoutResult PairedCheckoutGuard::create(const StartRentalRequest& request) {
@@ -229,6 +239,10 @@ PairedCheckoutResult PairedCheckoutGuard::create(const StartRentalRequest& reque
             return !stopSignal_.load() && sameAccount() && pairing_.submissionReady();
         }); }
         catch (const PairedSubmissionCancelled&) { return cancelUnsubmitted(); }
+        catch (const PairedSubmissionNotSubmitted& error) {
+            result_.preparationError = error.cause();
+            return cancelUnsubmitted();
+        }
         catch (...) {
             pairing_.cancelAndJoin();
             record_.stopRequested = true;
@@ -253,8 +267,22 @@ PairedCheckoutResult PairedCheckoutGuard::create(const StartRentalRequest& reque
         if (preparingDeadline_ && clock_() >= *preparingDeadline_)
             return failPaid("Rental preparation deadline exceeded");
         if (receipt.reportedError) return failPaid("Provider reported a partial creation failure");
+        pairedEndpoint_ = prepared.endpoint;
         RentalInspection evidence;
-        if (!inspect(evidence)) return failPaid("Created rental ownership could not be verified");
+        try {
+            if (!inspect(evidence)) return failPaid("Created rental ownership could not be verified");
+        } catch (const RepositoryError& error) {
+            if (error.kind() != RepositoryErrorKind::NetworkFailure &&
+                error.kind() != RepositoryErrorKind::Unavailable &&
+                error.kind() != RepositoryErrorKind::InvalidResponse) throw;
+            if (record_.stopRequested || stopSignal_.load()) return stopKnown();
+            if (clock_() >= *preparingDeadline_) return failPaid("Rental preparation deadline exceeded");
+            result_.state = PairedCheckoutState::Preparing;
+            result_.rental = record_.rental;
+            result_.preparationError = error.kind();
+            result_.message = "Waiting to verify the created rental after a temporary read failure";
+            return result_;
+        }
         if (evidence.state == RentalInspectionState::Terminal) return terminal();
         if (stopSignal_.load()) return stopKnown();
         record_.phase = PairedCheckoutPhase::Pairing;
@@ -306,30 +334,44 @@ PairedCheckoutResult PairedCheckoutGuard::pollImpl(bool retryTransient) {
     try {
         RentalInspection evidence;
         bool verified = false;
-        try {
-            verified = inspect(evidence);
-        } catch (const RepositoryError& error) {
-            // This exception boundary covers only the read-only inspection.
-            // Never turn a failed journal write or an uncertain mutation into
-            // permission to resume another stream.
-            if (!retryTransient || (error.kind() != RepositoryErrorKind::NetworkFailure &&
-                error.kind() != RepositoryErrorKind::Unavailable)) throw;
-            if (record_.stopRequested || stopSignal_.load()) return stopKnown();
-            if (!sameAccount()) return failPaid("Account changed during resume inspection");
-            if (!paired_ || !pairedEndpoint_)
-                return recovery("Explicit same-rental reconnect is required");
-            result_.state = PairedCheckoutState::Preparing;
-            result_.rental = record_.rental;
-            result_.stopRequested = false;
-            result_.endpoint.reset();
-            result_.preparationError = error.kind();
-            result_.message = "Waiting to verify the exact rental after a temporary network failure";
-            return result_;
+        const bool ordinaryPostReady = !retryTransient && !preparingDeadline_;
+        constexpr unsigned ordinaryAttemptLimit = 3;
+        for (unsigned attempt = 1; ; ++attempt) {
+            try {
+                verified = inspect(evidence);
+            } catch (const RepositoryError& error) {
+                // This exception boundary covers only the read-only inspection.
+                // Never turn a failed journal write or an uncertain mutation into
+                // permission to resume another stream.
+                const bool temporary = error.kind() == RepositoryErrorKind::NetworkFailure ||
+                    error.kind() == RepositoryErrorKind::Unavailable || error.kind() == RepositoryErrorKind::InvalidResponse;
+                if (!temporary) throw;
+                if (record_.stopRequested || stopSignal_.load()) return stopKnown();
+                if (!sameAccount()) return failPaid("Account changed during rental inspection");
+                if (preparingDeadline_ && clock_() >= *preparingDeadline_)
+                    return failPaid("Rental preparation deadline exceeded");
+                if (!pairedEndpoint_ || (retryTransient && !paired_))
+                    return recovery("Explicit same-rental reconnect is required");
+                if (ordinaryPostReady) {
+                    if (attempt == ordinaryAttemptLimit) throw;
+                    continue;
+                }
+                result_.state = PairedCheckoutState::Preparing;
+                result_.rental = record_.rental;
+                result_.stopRequested = false;
+                result_.endpoint.reset();
+                result_.preparationError = error.kind();
+                result_.message = "Waiting to verify the exact rental after a temporary read failure";
+                return result_;
+            }
+            break;
         }
         if (!verified) return failPaid("Exact rental ownership could not be verified");
         if (evidence.state == RentalInspectionState::Terminal) return terminal();
         if (stopSignal_.load()) return stopKnown();
-        if (!paired_) return recovery("Explicit same-rental reconnect is required");
+        if (!paired_ && (!pairedEndpoint_ ||
+            (record_.phase != PairedCheckoutPhase::RentalKnown && record_.phase != PairedCheckoutPhase::Pairing)))
+            return recovery("Explicit same-rental reconnect is required");
         if (preparingDeadline_ && clock_() >= *preparingDeadline_)
             return failPaid("Rental preparation deadline exceeded");
         if (evidence.state != RentalInspectionState::Ready) {
@@ -344,6 +386,11 @@ PairedCheckoutResult PairedCheckoutGuard::pollImpl(bool retryTransient) {
             evidence.endpoint->httpPort != pairedEndpoint_->httpPort ||
             evidence.endpoint->httpsPort != pairedEndpoint_->httpsPort)
             return failPaid("Ready rental endpoint does not match the paired host");
+        if (!paired_) {
+            if (!pairing_.complete() || !sameAccount() || stopSignal_.load()) return failPaid("Pairing did not complete");
+            pairing_.cancelAndJoin();
+            paired_ = true;
+        }
         record_.phase = PairedCheckoutPhase::Streaming;
         try { persist(); }
         catch (...) { return failPaid("Streaming phase could not be journaled"); }
@@ -410,11 +457,75 @@ PairedCheckoutResult PairedCheckoutGuard::reconnect() {
         return failPaid("Same-rental reconnect failed");
     }
 }
+PairedCheckoutResult PairedCheckoutGuard::stopExisting(const RentalId& rental, const EntityId& computer) {
+    if (unresolved()) throw RepositoryError(RepositoryErrorKind::ActiveRentalExists, "Resolve the recorded rental first");
+    const auto auth = api_.auth();
+    if (!auth.authenticated() || auth.account.empty() || rental.provider != ProviderId::FogHub ||
+        !validRentalId(rental) || computer.empty() || computer.provider != rental.provider ||
+        auth.account.provider != rental.provider)
+        throw RepositoryError(RepositoryErrorKind::InvalidRequest, "Invalid FogHub session selection");
+
+    const auto evidence = api_.inspectRental(rental);
+    const auto current = api_.auth();
+    if (!current.authenticated() || current.account != auth.account || current.generation != auth.generation ||
+        evidence.rental != rental || evidence.account != auth.account || evidence.computer != computer ||
+        evidence.state == RentalInspectionState::Unknown)
+        throw RepositoryError(RepositoryErrorKind::OutcomeUnknown, "Selected FogHub session could not be verified");
+    record_ = {rental.provider, auth.account, computer, rental, PairedCheckoutPhase::StopRequested, true};
+    generation_ = auth.generation;
+    result_ = {};
+    result_.rental = rental;
+    persist();
+    pending_ = true;
+    stopSignal_.store(true);
+    return stopKnown();
+}
 PairedCheckoutResult PairedCheckoutGuard::stop() {
     resetPreparationDiagnostics();
     if (invalid_) return recovery("Rental journal is invalid; do not guess a rental ID");
     if (!pending_) return result_;
     return stopKnown();
+}
+bool PairedCheckoutGuard::canManuallyResolve() const noexcept {
+    return pending_ && !invalid_ && record_.provider == ProviderId::FogHub &&
+        record_.rental.empty() && result_.state == PairedCheckoutState::RecoveryRequired;
+}
+PairedCheckoutResult PairedCheckoutGuard::acknowledgeManualResolution() {
+    if (!canManuallyResolve()) return result_;
+    resetPreparationDiagnostics();
+    try {
+        const auto auth = api_.auth();
+        if (!auth.authenticated() || auth.account != record_.account)
+            return recovery("Restore the original FogHub account to verify manual recovery");
+        generation_ = auth.generation;
+        bool cleared = false;
+        api_.resolveUnknownPairedCreate(record_.account,[&] {
+            if (!sameAccount())
+                throw RepositoryError(RepositoryErrorKind::NotAuthenticated,"FogHub account changed");
+            journal_->clear();
+            cleared = true;
+        });
+        if (!cleared) return recovery("Recorded launch could not be cleared");
+    } catch (const JournalError&) {
+        return recovery("FogHub history was verified but the recorded launch could not be cleared");
+    } catch (const RepositoryError& error) {
+        result_.preparationError = error.kind();
+        if (error.kind() == RepositoryErrorKind::ActiveRentalExists)
+            return recovery("Finish active sessions in FogHub before confirming recovery");
+        return recovery("FogHub could not verify the account is idle");
+    } catch (...) {
+        return recovery("FogHub manual recovery could not be confirmed");
+    }
+    pairing_.cancelAndJoin();
+    paired_ = false;
+    pending_ = false;
+    record_ = {};
+    stopSignal_.store(false);
+    pairedEndpoint_.reset();
+    preparingDeadline_.reset();
+    result_ = {};
+    result_.message = "Recorded launch cleared after checking FogHub history";
+    return result_;
 }
 PairedCheckoutResult PairedCheckoutGuard::bindAuthenticatedAccount() {
     resetPreparationDiagnostics();

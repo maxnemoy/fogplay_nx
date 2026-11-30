@@ -16,10 +16,24 @@ void ApplicationController::setCaptcha(const fog::AuthResult& response) {
     if (!captcha_) throw std::runtime_error("Cannot create captcha texture.");
 }
 
+void ApplicationController::cancelSignIn() {
+    if (rentalSession_.state().pending) {
+        screen_ = Screen::Recovery;
+        return;
+    }
+    const bool protectedReturn = loginReturn_ == Screen::History || loginReturn_ == Screen::Sessions;
+    screen_ = protectedReturn ? Screen::Games : loginReturn_;
+    if (screen_ == Screen::Games) {
+        if (catalog_.items().empty()) loadGames();
+        else selection_ = catalog_.selected();
+    }
+}
+
 void ApplicationController::beginLogin() {
+    clearPrivateProviderData(loginProvider_);
     if (loginAuth().capabilities().method == fog::LoginMethod::Credentials) {
         diagnostic("Login selected: provider=FH method=credentials");
-        screen_ = Screen::Profile;
+        screen_ = credentialRetryScreen();
         status_.clear();
         try {
             auto identifier = keyboard("FogHub: login", "", 128);
@@ -46,7 +60,7 @@ void ApplicationController::beginLogin() {
                 return loginAuth().begin(request);
             });
         } catch (...) {
-            screen_ = Screen::Profile;
+            screen_ = credentialRetryScreen();
             diagnostic("Login failed: provider=FH stage=credentials; details omitted.");
             throw;
         }
@@ -54,9 +68,7 @@ void ApplicationController::beginLogin() {
     }
     const auto phone = keyboard("Phone number +7...", "+7", 20);
     if (!phone || phone->empty()) {
-        screen_ = rentalSession_.state().pending ? Screen::Recovery : Screen::Games;
-        selection_ = 0;
-        if (!rentalSession_.state().pending && catalog_.items().empty()) loadGames();
+        cancelSignIn();
         return;
     }
     const auto enteredPhone = *phone;
@@ -71,7 +83,7 @@ void ApplicationController::enterCode() {
         const auto code = keyboard("Text from captcha image", "", 32);
         if (code && !code->empty()) start(Task::Captcha, [this, value=*code] { return loginAuth().answer({fog::AuthStep::Captcha,value}); });
     } else if (authStep_ == fog::AuthStep::Otp) {
-        const auto code = keyboard("SMS code", "", 12, true);
+        const auto code = keyboard(loginProvider_ == fog::ProviderId::FogHub ? "FogHub: Telegram / VK code" : "SMS code", "", 12, true);
         if (code && !code->empty()) start(Task::Otp, [this, value=*code] { return loginAuth().answer({fog::AuthStep::Otp,value}); });
     }
 }

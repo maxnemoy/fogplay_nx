@@ -1,16 +1,29 @@
 #pragma once
+#include "core/domain/repository_error.hpp"
 #include "features/auth/domain/auth_repository.hpp"
 #include "features/account/domain/account_repository.hpp"
 #include "features/auth/infrastructure/foghub_cookie_storage.hpp"
 #include "features/providers/infrastructure/foghub_transport.hpp"
 #include "features/providers/infrastructure/foghub_html.hpp"
+#include <nlohmann/json.hpp>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <map>
 #include <functional>
 
 namespace fog::foghub {
-// One serialized worker owns the session, its repositories and cookie store.
+class GamerApiError final : public RepositoryError {
+public:
+    GamerApiError(long status, nlohmann::json details);
+    long status() const noexcept { return status_; }
+    const nlohmann::json& details() const noexcept { return details_; }
+private:
+    long status_;
+    nlohmann::json details_;
+};
+
+// One serialized worker owns the session, its repositories and saved sign-in.
 class Session {
 public:
     using Diagnostic = std::function<void(const std::string&)>;
@@ -19,12 +32,16 @@ public:
     bool authenticated() const noexcept { return authenticated_.load(); }
     void validateLogin(const LoginRequest&) const;
     AuthResult login(const LoginRequest&);
+    AuthResult answer(const AuthAnswer&);
     RestoreAuthResult restore();
     void forget();
     std::string storageError() const { return storageError_; }
     UserProfile profile();
     std::vector<HistoryEntry> history();
     std::string readPublic(const std::string& path);
+    bool usesGamerApi() const noexcept { return transport_.usesGamerApi(); }
+    nlohmann::json gamerApi(const std::string& path, const std::optional<nlohmann::json>& body = std::nullopt);
+    std::vector<nlohmann::json> gamerSessions(bool activeOnly = false);
     void cancel() noexcept { transport_.cancel(); }
 private:
     friend class Catalog;
@@ -45,16 +62,25 @@ private:
     WebResponse submitSessionRating(const std::string& rental,const Query& fields);
     WebResponse get(const std::string& path, bool requiresAuth);
     UserProfile verifiedProfile();
+    nlohmann::json requestGamer(const std::string& path, const std::optional<nlohmann::json>& body,
+        const std::string& token);
+    AuthResult acceptGamerLogin(const nlohmann::json& data);
+    UserProfile verifiedGamerProfile();
+    void clearChallenge() noexcept;
     void invalidate(bool removeSaved);
     void persist();
     void accept(const UserProfile& profile);
     void balanceDiagnostic(const std::string&) const noexcept;
-    void catalogDiagnostic(const std::string&) const noexcept;
     WebTransport& transport_;
     CookieStore& storage_;
     AuthData auth_{{ProviderId::FogHub,{}}, AuthState::SignedOut, 0};
     std::atomic_bool authenticated_{false};
     std::string storageError_;
+    std::string bearerToken_;
+    std::string gamerUserId_;
+    std::string twoFactorToken_;
+    std::chrono::steady_clock::time_point twoFactorExpires_{};
+    int twoFactorAttempts_ = 0;
     Diagnostic diagnostic_;
 };
 
@@ -66,7 +92,7 @@ public:
     AuthCapabilities capabilities() const noexcept override { return {LoginMethod::Credentials}; }
     void validateLogin(const LoginRequest& request) const override { session_.validateLogin(request); }
     AuthResult begin(const LoginRequest& request) override { return session_.login(request); }
-    AuthResult answer(const AuthAnswer&) override;
+    AuthResult answer(const AuthAnswer& answer) override { return session_.answer(answer); }
     RestoreAuthResult restore() override { return session_.restore(); }
     void forget() override { session_.forget(); }
     std::string storageError() const override { return session_.storageError(); }
@@ -87,6 +113,7 @@ public:
     Page<Game> games(const GameQuery&) override;
     Game game(const EntityId&) override;
     Page<Computer> computers(const ComputerQuery&) override;
+    std::optional<Computer> computer(const EntityId&) override;
     AutomaticComputers recommend(const ComputerQuery&) override;
     std::vector<Computer> playStationComputers(const CatalogProgress& = {}, const CatalogCancellation& = {}) override;
     void cancel() noexcept override { session_.cancel(); }
@@ -94,7 +121,7 @@ private:
     Session& session_;
 };
 
-// Isolated public catalog with in-memory cookies and no account storage.
+// Isolated, unauthenticated Gamer API catalog.
 std::shared_ptr<CatalogRepository> makePublicCatalog(Session::Diagnostic diagnostic = {});
 
 // Owns the read adapters; composition attaches rental and streaming separately.

@@ -42,7 +42,7 @@ public:
         try { media_.resetVideoDecoder(); } catch (const VideoDecodeError& error) { translated(error); }
     }
     void video(const ::stream::Packet& packet) override {
-        try { media_.video(packet.data.data(),packet.data.size(),packet.firstPacketMs,packet.enqueueMs); }
+        try { media_.video(packet); }
         catch (const VideoDecodeError& error) { translated(error); }
     }
     void audio(const ::stream::Packet& packet) override { media_.audio(packet.data.data(),packet.data.size(),packet.enqueueMs); }

@@ -80,6 +80,10 @@ struct Repo final : RentalRepository {
         RentalInspectionState::Ready, PairedEndpoint{"host.invalid", 47984, 47989}};
     PairedLaunchReceipt receipt{id("rental"), false};
     bool supported = true, createThrows = false, inspectThrows = false, finishThrows = false;
+    std::optional<RepositoryErrorKind> notSubmitted;
+    std::optional<RepositoryErrorKind> manualRecoveryError;
+    bool manualResolved = false;
+    int manualVerifications = 0;
     bool finishTerminal = true, missingAfterFinish = false, reconnectSupported = false;
     bool badPreparation = false, reviewRequired = false;
     std::optional<PairedPreparationStage> preparationStage;
@@ -108,8 +112,18 @@ struct Repo final : RentalRepository {
         require(disk.saved.pending && disk.saved.record.rental.empty() &&
             disk.saved.record.phase == PairedCheckoutPhase::Intent, "durable no-ID intent precedes paid POST");
         if (createAction) createAction();
+        if (notSubmitted) throw PairedSubmissionNotSubmitted(*notSubmitted);
         if (createThrows) throw RepositoryError(RepositoryErrorKind::OutcomeUnknown, "private URL and PIN");
         return receipt;
+    }
+    void resolveUnknownPairedCreate(const AccountId& owner,const std::function<void()>& clear) override {
+        ++manualVerifications;
+        require(owner == identity.account && identity.authenticated(), "manual verification scoped to original account");
+        require(disk.saved.pending && disk.saved.record.rental.empty(), "manual check keeps unknown journal pending");
+        if (manualRecoveryError) throw RepositoryError(*manualRecoveryError,"private detail");
+        clear();
+        require(!disk.saved.pending,"journal is cleared before releasing provider block");
+        manualResolved = true;
     }
     RentalInspection inspectRental(const RentalId& rental) override {
         ++inspections;
@@ -192,7 +206,7 @@ void sameRentalStreamRefresh() {
           "fresh terminal evidence prevents a stream refresh without another paid operation"); }
 }
 void sameRentalResumeInspection() {
-    for (const auto kind : {RepositoryErrorKind::NetworkFailure, RepositoryErrorKind::Unavailable}) {
+    for (const auto kind : {RepositoryErrorKind::NetworkFailure, RepositoryErrorKind::Unavailable, RepositoryErrorKind::InvalidResponse}) {
         Fixture f;
         require(f.create().state == PairedCheckoutState::Ready, "resume fixture starts paired and ready");
         const auto original = f.disk.saved.record;
@@ -269,14 +283,91 @@ void sameRentalResumeInspection() {
       require(f.guard->inspectForResume().state == PairedCheckoutState::RecoveryRequired &&
           !f.guard->result().endpoint && f.repo.finishes == 0 && f.pair.begins == 1,
           "journal-only recovery has no paired host and cannot retry automatic resume"); }
-    { Fixture f; f.create(); f.repo.inspectThrows = true;
-      require(f.guard->poll().state == PairedCheckoutState::RecoveryRequired &&
-          f.disk.saved.record.stopRequested && !f.guard->result().endpoint,
-          "ordinary poll retains fail-paid semantics on read-only network failure"); }
-    { Fixture f; f.create(); f.repo.inspectThrows = true; f.repo.inspectionKind = RepositoryErrorKind::InvalidResponse;
-      require(f.guard->inspectForResume().state == PairedCheckoutState::RecoveryRequired &&
-          f.disk.saved.record.stopRequested && !f.guard->result().endpoint,
-          "invalid provider response is refused rather than treated as a temporary network outage"); }
+}
+void ordinaryInspectionRetries() {
+    for (const auto kind : {RepositoryErrorKind::NetworkFailure, RepositoryErrorKind::Unavailable, RepositoryErrorKind::InvalidResponse}) {
+        { Fixture f;
+          require(f.create().state == PairedCheckoutState::Ready, "ordinary retry fixture starts ready");
+          const auto inspections = f.repo.inspections;
+          f.repo.inspectThrows = true; f.repo.inspectionKind = kind;
+          f.repo.inspectAction = [&] { if (f.repo.inspections == inspections + 3) f.repo.inspectThrows = false; };
+          const auto result = f.guard->poll();
+          require(result.state == PairedCheckoutState::Ready && result.endpoint && !result.preparationError &&
+              f.repo.inspections == inspections + 3 && f.repo.creates == 1 && f.repo.finishes == 0 &&
+              f.repo.reconnects == 0 && f.pair.begins == 1 && !f.disk.saved.record.stopRequested,
+              "ordinary poll recovers on the third read attempt without close, create, reconnect or pairing"); }
+        { Fixture f; f.create();
+          const auto inspections = f.repo.inspections;
+          f.repo.inspectThrows = true; f.repo.inspectionKind = kind;
+          const auto result = f.guard->poll();
+          require(result.state == PairedCheckoutState::RecoveryRequired && result.stopRequested &&
+              f.disk.saved.record.stopRequested && f.repo.inspections == inspections + 4 &&
+              f.repo.finishes == 0 && f.repo.creates == 1,
+              "three failed ordinary reads preserve fail-paid recovery and only the stop path rereads"); }
+    }
+    { Fixture f; f.create();
+      const auto inspections = f.repo.inspections;
+      f.repo.inspectThrows = true;
+      f.repo.inspectAction = [&] { if (f.repo.inspections == inspections + 4) f.repo.inspectThrows = false; };
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::Terminal && f.repo.inspections == inspections + 5 &&
+          f.repo.finishes == 1 && f.repo.creates == 1 && !f.guard->unresolved(),
+          "ordinary retry exhaustion retains safe stop after fresh exact ownership verification"); }
+    { Fixture f; f.create();
+      const auto inspections = f.repo.inspections;
+      bool signaled = false; f.repo.inspectThrows = true;
+      f.repo.inspectAction = [&] {
+          if (!signaled) { signaled = true; f.guard->requestStop(); f.repo.inspectThrows = false; }
+      };
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::Terminal && f.repo.inspections == inspections + 3 &&
+          f.repo.finishes == 1 && f.repo.creates == 1,
+          "stop intent during an ordinary outage preempts another ordinary retry"); }
+    { Fixture f; f.create();
+      const auto inspections = f.repo.inspections;
+      f.repo.inspectThrows = true;
+      f.repo.inspectAction = [&] { ++f.repo.identity.generation; };
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::RecoveryRequired && f.repo.inspections == inspections + 1 &&
+          f.repo.finishes == 0 && f.repo.creates == 1 && f.disk.saved.record.stopRequested,
+          "account change during a failed ordinary read prevents retry and wrong-account close"); }
+    { Fixture f; f.create(); f.repo.evidence.rental = id("other");
+      const auto inspections = f.repo.inspections;
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::RecoveryRequired && f.repo.inspections == inspections + 2 &&
+          f.repo.finishes == 0 && f.repo.creates == 1,
+          "identity mismatch remains immediate and never authorizes a foreign close"); }
+    { Fixture f; f.create(); f.repo.evidence.state = RentalInspectionState::Terminal;
+      const auto inspections = f.repo.inspections;
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::Terminal && f.repo.inspections == inspections + 1 &&
+          f.repo.finishes == 0 && !f.guard->unresolved(),
+          "terminal proof remains immediate without retry or close"); }
+    { Fixture f; f.create(); f.repo.evidence.endpoint->host = "changed.invalid";
+      const auto inspections = f.repo.inspections;
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::Terminal && f.repo.inspections == inspections + 3 &&
+          f.repo.finishes == 1 && f.repo.creates == 1,
+          "endpoint mismatch retains immediate fail-paid behavior without ordinary read retries"); }
+    { Fixture f; f.create();
+      const auto inspections = f.repo.inspections;
+      f.disk.failWrite = f.disk.writes + 1;
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::Terminal && f.repo.inspections == inspections + 3 &&
+          f.repo.finishes == 1 && f.repo.creates == 1,
+          "journal failure after a valid ordinary read is not retried as a read outage"); }
+    { Fixture f; f.create(); f.repo.evidence.endpoint->host = "changed.invalid";
+      f.repo.finishThrows = true; f.repo.finishTerminal = false;
+      const auto inspections = f.repo.inspections;
+      const auto result = f.guard->poll();
+      require(result.state == PairedCheckoutState::RecoveryRequired && f.repo.inspections == inspections + 3 &&
+          f.repo.finishes == 1 && f.repo.creates == 1 && f.disk.saved.record.stopAttempted,
+          "uncertain close mutation is never replayed by ordinary inspection retry"); }
+    { Fixture f; f.repo.inspectThrows = true;
+      const auto result = f.create();
+      require(result.state == PairedCheckoutState::Preparing && f.repo.inspections == 1 &&
+          f.repo.finishes == 0 && f.repo.creates == 1,
+          "preparing read outage retains one inspection per externally scheduled poll"); }
 }
 void beforeSubmitFailures() {
     { Fixture f; f.repo.preparationStage=PairedPreparationStage::FreshPairingLink;
@@ -384,9 +475,19 @@ void beforeSubmitFailures() {
     { Fixture f; f.pair.readyOk = false; f.create();
       require(f.repo.creates == 0 && !f.disk.saved.pending, "not-ready pair never charges"); }
     { Fixture f; f.pair.alive = false;
-      require(f.create().state == PairedCheckoutState::Idle && f.repo.creates == 0 &&
-          !f.disk.saved.pending && !f.guard->unresolved(),
-          "pair expired before dispatch clears known unsubmitted intent"); }
+      const auto result=f.create();
+      require(result.state == PairedCheckoutState::Idle && f.repo.creates == 0 &&
+          !f.disk.saved.pending && !f.guard->unresolved() && !result.preparationError &&
+          result.message=="Rental submission cancelled before the paid request",
+          "pair expiry remains distinct user cancellation without a stale diagnostic"); }
+    { Fixture f; f.repo.notSubmitted=RepositoryErrorKind::NetworkFailure;
+      const auto result=f.create();
+      require(result.state==PairedCheckoutState::Idle && result.preparationError==RepositoryErrorKind::NetworkFailure &&
+          f.guard->result().preparationError==result.preparationError &&
+          result.message=="Rental submission failed before the paid request" && !f.disk.saved.pending &&
+          !f.guard->unresolved(), "safe pre-dispatch cleanup retains the original failure category");
+      f.repo.notSubmitted.reset();
+      require(f.create().state==PairedCheckoutState::Ready, "cleaned pre-dispatch failure permits a later explicit attempt"); }
     { Fixture f; f.pair.beginOk = false; f.create();
       require(f.repo.creates == 0 && f.pair.joins >= 2, "begin failure joins without charge"); }
     { Fixture f; f.pins.pin = "x427"; f.create();
@@ -444,8 +545,18 @@ void ownershipAndPairingFailures() {
       require(f.create().state == PairedCheckoutState::Terminal && f.repo.finishes == 1,
           "stream phase SD failure prevents launch and stops"); }
     { Fixture f; f.repo.inspectThrows = true;
-      require(f.create().state == PairedCheckoutState::RecoveryRequired && f.repo.finishes == 0,
-          "unverifiable ownership never authorizes finish"); }
+      require(f.create().state == PairedCheckoutState::Preparing && f.repo.finishes == 0,
+          "temporary ownership read failure waits without authorizing finish");
+      f.repo.inspectThrows = false;
+      require(f.guard->poll().state == PairedCheckoutState::Ready && f.pair.completes == 1,
+          "successful bounded reread completes the original pairing"); }
+    { Fixture f; f.repo.inspectThrows = true;
+      f.repo.inspectAction = [&] { f.guard->requestStop(); };
+      require(f.create().state == PairedCheckoutState::RecoveryRequired && f.repo.finishes == 0 &&
+          f.disk.saved.record.stopRequested, "stop during a temporary post-receipt read takes priority over retry");
+      f.repo.inspectThrows = false;
+      require(f.guard->stop().state == PairedCheckoutState::Terminal && f.repo.finishes == 1,
+          "fresh ownership verification completes the requested stop"); }
     { Fixture f; f.pair.completeAction = [&] { f.guard->requestStop(); };
       require(f.create().state == PairedCheckoutState::Terminal, "HOME during pair completion stops rental"); }
     { Fixture f; f.repo.evidence.endpoint.reset();
@@ -525,6 +636,35 @@ void exactTerminationOnly() {
       require(f.create().state == PairedCheckoutState::Terminal && f.repo.finishes == 1,
           "receipt remains actionable if every post-create journal write fails"); }
 }
+void manualRecoveryOfUnknownCreate() {
+    Fixture f;
+    require(!f.guard->canManuallyResolve(), "idle checkout has no manual recovery");
+    f.repo.createThrows = true;
+    require(f.create().state == PairedCheckoutState::RecoveryRequired && f.guard->canManuallyResolve(),
+        "unknown launch without exact ID offers manual recovery");
+    f.reset();
+    f.repo.identity.account = id("other");
+    require(f.guard->acknowledgeManualResolution().state == PairedCheckoutState::RecoveryRequired &&
+        f.repo.manualVerifications == 0 && f.disk.saved.pending, "a different account cannot clear the unknown launch");
+    f.repo.identity.account = id("account");
+    ++f.repo.identity.generation;
+    f.repo.manualRecoveryError = RepositoryErrorKind::ActiveRentalExists;
+    require(f.guard->acknowledgeManualResolution().state == PairedCheckoutState::RecoveryRequired &&
+        f.disk.clears == 0 && f.disk.saved.pending, "active account keeps the unknown launch pending");
+    f.repo.manualRecoveryError.reset();
+    f.disk.failClear = true;
+    require(f.guard->acknowledgeManualResolution().state == PairedCheckoutState::RecoveryRequired &&
+        !f.repo.manualResolved && f.disk.saved.pending, "disk failure preserves manual recovery");
+    f.disk.failClear = false;
+    require(f.guard->acknowledgeManualResolution().state == PairedCheckoutState::Idle &&
+        f.repo.manualResolved && !f.disk.saved.pending && !f.guard->unresolved() && !f.guard->canManuallyResolve(),
+        "verified manual recovery unblocks the checkout");
+    require(f.repo.creates == 1 && f.repo.finishes == 0 && f.repo.inspections == 0,
+        "manual recovery neither retries launch nor guesses a rental to stop");
+    f.repo.createThrows = false;
+    require(f.create().state == PairedCheckoutState::Ready && !f.guard->canManuallyResolve(),
+        "normal launch works after recovery, and a known ID is ineligible");
+}
 void recoveryAndReconnect() {
     { Fixture f; f.create(); f.repo.identity.state = AuthState::SignedOut; f.reset();
       f.repo.identity.state = AuthState::Authenticated; f.repo.identity.generation += 2;
@@ -576,8 +716,9 @@ void recoveryAndReconnect() {
 }
 int main() {
     try {
-        successAndStop(); sameRentalStreamRefresh(); sameRentalResumeInspection(); beforeSubmitFailures(); unknownAndPartialCreation();
-        ownershipAndPairingFailures(); exactTerminationOnly(); recoveryAndReconnect();
+        successAndStop(); sameRentalStreamRefresh(); sameRentalResumeInspection(); ordinaryInspectionRetries();
+        beforeSubmitFailures(); unknownAndPartialCreation();
+        ownershipAndPairingFailures(); exactTerminationOnly(); recoveryAndReconnect(); manualRecoveryOfUnknownCreate();
         std::cout << "Paired checkout: " << assertions << " assertions passed\n";
         return 0;
     } catch (const std::exception& error) {

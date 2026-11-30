@@ -1,6 +1,8 @@
 #include "features/catalog/infrastructure/artwork.hpp"
+#include "core/constants/resources.hpp"
 #include <SDL.h>
 #include <SDL_image.h>
+#include <curl/curl.h>
 #include <webp/encode.h>
 #include <atomic>
 #include <algorithm>
@@ -29,6 +31,12 @@ extern "C" ssize_t __wrap_write(int descriptor, const void* data, std::size_t co
 
 // A texture upload failure must enter the same cooldown/fallback path as bad bytes.
 std::atomic_bool failNextArtworkUpload{false};
+std::atomic_bool failNextArtworkDownload{false};
+extern "C" CURLcode __real_curl_easy_perform(CURL*);
+extern "C" CURLcode __wrap_curl_easy_perform(CURL* handle) {
+    if (failNextArtworkDownload.exchange(false)) return CURLE_COULDNT_CONNECT;
+    return __real_curl_easy_perform(handle);
+}
 extern "C" SDL_Texture* __real_SDL_CreateTextureFromSurface(SDL_Renderer*, SDL_Surface*);
 extern "C" SDL_Texture* __wrap_SDL_CreateTextureFromSurface(SDL_Renderer* renderer, SDL_Surface* surface) {
     if (failNextArtworkUpload.exchange(false)) return nullptr;
@@ -75,6 +83,19 @@ SDL_Texture* awaitTexture(fog::ArtworkCache& cache, SDL_Renderer* renderer, cons
     throw std::runtime_error("Texture was not uploaded");
 }
 void validation() {
+    const std::string vk = "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/";
+    assert(fog::validArtworkUrl(vk + "51efc6ee-4ba9-40db-aa3d-192536506053.jpeg"));
+    assert(!fog::validArtworkUrl(vk + "../private.jpg"));
+    assert(!fog::validArtworkUrl(vk + "cover.jpg?token=secret"));
+    assert(!fog::validArtworkUrl("https://vkplay.ru.evil/hotbox/showcase/gamelocale/picture_horizontal/a.jpg"));
+    const std::string vkDraft = "https://vkplay.ru/hotbox/showcase/gamelocaledraft/picture_horizontal/";
+    assert(fog::validArtworkUrl(vkDraft + "12513416-b57e-4fb7-a36b-b6d547ff3de7.jpg"));
+    assert(fog::validArtworkUrl(vkDraft + "0b5b1b1c-83ca-49a4-b238-338745364cf6.jpeg"));
+    assert(!fog::validArtworkUrl(vkDraft + "../private.jpg"));
+    assert(!fog::validArtworkUrl(vkDraft + "cover.jpg?token=secret"));
+    assert(!fog::validArtworkUrl(vkDraft + "cover.svg"));
+    assert(!fog::validArtworkUrl("https://vkplay.ru.evil/hotbox/showcase/gamelocaledraft/picture_horizontal/a.jpg"));
+    assert(!fog::validArtworkUrl("https://vkplay.ru/hotbox/showcase/gamelocaledraft/private/a.jpg"));
     assert(fog::validArtworkUrl(prefix + "73/8a/cover-425x267.webp"));
     const std::vector<std::string> invalid = {
         "http://fogplay.mts.ru/image/preview/a.webp", "https://fogplay.mts.ru.evil/image/preview/a.webp",
@@ -107,7 +128,37 @@ void validation() {
         "https://shared.cloudflare.steamstatic.com/steam/apps/570/header.jpg",
         steamPrefix + std::string(1024, '1') + "/header.jpg"
     };
-    for (const auto& url : invalid) assert(!fog::validArtworkUrl(url));
+    for (const auto& url : invalid) {
+        assert(!fog::validArtworkUrl(url));
+        assert(fog::fogHubArtworkUrl(url).empty());
+    }
+    const std::string hash = "e1367f10d469137a2ced522b642a9b1ee10450da";
+    const std::string version = steamPrefix + "3932890/" + hash + "/";
+    const std::vector<std::string> steamAssets = {
+        version + "header.jpg", version + "header_alt_assets_9.jpg",
+        version + "capsule_231x87.jpg", version + "capsule_231x87_alt_assets_9.jpg",
+        steamPrefix + "3932890/header_alt_assets_9.jpg", steamPrefix + "3932890/capsule_231x87.jpg"
+    };
+    for (const auto& asset : steamAssets) {
+        assert(fog::validArtworkUrl(asset));
+        assert(fog::fogHubArtworkUrl(asset) == asset);
+        assert(!fog::validArtworkUrl(asset + "?t=1770712130"));
+        assert(fog::fogHubArtworkUrl(asset + "?t=1770712130") == asset);
+    }
+    for (const auto& asset : {version + "header_alt_assets_.jpg",
+            version + "header_alt_assets_9/other.jpg", version + "header_alt_assets_9.jpg/extra",
+            version + "library_600x900.jpg", steamPrefix + "3932890/short_hash/header.jpg",
+            steamPrefix + "3932890/" + hash + "g/header.jpg",
+            steamPrefix + "3932890/" + std::string(40, 'g') + "/header.jpg",
+            steamPrefix + "3932890/" + hash + "/extra/header.jpg"}) {
+        assert(!fog::validArtworkUrl(asset));
+        assert(fog::fogHubArtworkUrl(asset + "?t=1770712130").empty());
+    }
+    for (const auto* query : {"?t=", "?t=abc", "?t=%31", "?t=-1", "?t=1&token=x", "?t=1#fragment",
+            "?t=1&t=2", "?token=x&t=1", "?t=123456789012345678901"}) {
+        assert(fog::fogHubArtworkUrl(steamHeader + query).empty());
+    }
+    assert(fog::fogHubArtworkUrl(prefix + "a.webp?t=123").empty());
     assert(fog::validArtworkUrl(steamHeader));
     assert(fog::validArtworkUrl(steamPrefix + "1/header.jpg"));
     assert(fog::validArtworkUrl("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/header.jpg"));
@@ -130,6 +181,27 @@ void validation() {
     assert(rejected(webp(1025, 1025)));
     const auto pixels = fog::decodeArtwork(webp(3, 2));
     assert(pixels.width == 3 && pixels.height == 2 && pixels.rgba.size() == 24);
+}
+void certificateBundles() {
+    const std::string vk = "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/cover.jpeg";
+    const std::string draft = "https://vkplay.ru/hotbox/showcase/gamelocaledraft/picture_horizontal/cover.jpg";
+    for (const auto& url : {vk, draft}) {
+        assert(fog::validArtworkUrl(url));
+        assert(std::string_view(fog::artworkCertificateBundle(url)) ==
+            fog::constants::resources::VkPlayOAuthCertificateBundle);
+    }
+    // A redirect hop is selected independently from its previous host.
+    for (const auto& url : {
+            prefix + "cover.webp", steamHeader,
+            std::string("https://vkplay.ru.evil/hotbox/showcase/gamelocale/picture_horizontal/cover.jpeg"),
+            std::string("https://vkplay.ru@evil/hotbox/showcase/gamelocale/picture_horizontal/cover.jpeg"),
+            std::string("https://vkplay.ru:443/hotbox/showcase/gamelocale/picture_horizontal/cover.jpeg"),
+            std::string("http://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/cover.jpeg"),
+            std::string("https://vkplay.ru/private/cover.jpeg"), vk + "?token=private"}) {
+        assert(std::string_view(fog::artworkCertificateBundle(url)) ==
+            fog::constants::resources::CertificateBundle);
+    }
+    std::cout << "Artwork native TLS bundle selection passed: exact validated VK hosts, both preview paths, other hosts and invalid URL rejection.\n";
 }
 void cancellation() {
     std::atomic_bool entered{false};
@@ -565,8 +637,67 @@ void manyFailedCandidates() {
 }
 
 }
-int main(int argc, char**) {
+std::string sourceDiagnostic(const std::string& event, unsigned source) {
+    const auto start = event.find("[source=" + std::to_string(source) + " ");
+    assert(start != std::string::npos);
+    const auto end = event.find(']', start);
+    assert(end != std::string::npos);
+    return event.substr(start, end - start);
+}
+void diagnosticStages(SDL_Renderer* renderer) {
+    const std::string vk = "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/fixture.jpeg";
+    const auto bytes = raster(false);
+    fog::ArtworkCache loaded([&](const std::string&, const std::atomic_bool&) { return bytes; });
+    std::string event;
+    assert(!loaded.pollDiagnostic(event));
+    loaded.setPaused(true);
+    assert(!loaded.request(std::string{}));
+    assert(!loaded.request(vk + "?fixture=private"));
+    assert(loaded.request(vk));
+    assert(loaded.pollDiagnostic(event, true));
+    assert(event.find("paused=1 queued=1 pending=1 ready=0") != std::string::npos);
+    assert(sourceDiagnostic(event, 0).find("empty=1 rejected=0") != std::string::npos);
+    assert(sourceDiagnostic(event, 3).find("rejected=1 enqueued=1") != std::string::npos);
+    assert(event.find("https") == std::string::npos && event.find("private") == std::string::npos);
+    assert(!loaded.pollDiagnostic(event, true));
+    loaded.setPaused(false);
+    assert(awaitTexture(loaded, renderer, vk));
+    assert(loaded.pollDiagnostic(event, true));
+    const auto stats = sourceDiagnostic(event, 3);
+    assert(stats.find("downloaded=1") != std::string::npos);
+    assert(stats.find("cacheHit=1 loaded=1") != std::string::npos);
+    assert(stats.find("width=3 height=2") != std::string::npos);
+    for (int i = 0; i < 100; ++i) { assert(loaded.request(vk)); assert(loaded.get(vk)); }
+    assert(!loaded.pollDiagnostic(event, true));
+    loaded.setPaused(true);
+    assert(!loaded.pollDiagnostic(event));
+    assert(loaded.pollDiagnostic(event, true));
+
+    for (unsigned stage = 1; stage <= 3; ++stage) {
+        fog::ArtworkCache failed([&](const std::string&, const std::atomic_bool&) {
+            if (stage == 1) throw std::runtime_error("private fixture download payload");
+            return stage == 2 ? std::vector<std::uint8_t>{1, 2, 3} : bytes;
+        });
+        failNextArtworkUpload = stage == 3;
+        assert(failed.request(vk));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!failed.exhausted({vk}) && std::chrono::steady_clock::now() < deadline) {
+            failed.update(renderer); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(failed.exhausted({vk}));
+        assert(failed.pollDiagnostic(event, true));
+        const auto failure = sourceDiagnostic(event, 3);
+        if (stage == 1) assert(failure.find("downloadError=1") != std::string::npos);
+        if (stage == 2) assert(failure.find("decodeError=1 decodeReason=6") != std::string::npos);
+        if (stage == 3) assert(failure.find("uploadError=1 uploadReason=2") != std::string::npos);
+        assert(event.find("private") == std::string::npos && event.find("https") == std::string::npos);
+        assert(!failed.request(vk));
+    }
+    std::cout << "Artwork diagnostics passed: source, empty/rejected URL, paused queue, stage failures, coalescing, interval, private data omission.\n";
+}
+int main(int argc, char** argv) {
     validation();
+    certificateBundles();
     manyFailedCandidates();
     cancellation();
     idleWorkerStop();
@@ -575,6 +706,7 @@ int main(int argc, char**) {
     auto* surface = SDL_CreateRGBSurfaceWithFormat(0, 640, 480, 32, SDL_PIXELFORMAT_RGBA32);
     auto* renderer = SDL_CreateSoftwareRenderer(surface);
     if (!surface || !renderer) throw std::runtime_error(SDL_GetError());
+    diagnosticStages(renderer);
     pauseAndResume(renderer);
     cacheAndEviction(renderer);
     malformedDownload(renderer);
@@ -586,7 +718,7 @@ int main(int argc, char**) {
     diskUnavailable(renderer);
     diskBounds(renderer);
     diskCancellation(renderer);
-    if (argc > 1) {
+    if (argc > 1 && std::string(argv[1]) != "--live-vk") {
         fog::ArtworkCache cache;
         const std::vector<std::string> liveUrls{
             prefix + "73/8a/738a26b0f0df8ba5165de481efaa7092-425x267.webp",
@@ -607,6 +739,44 @@ int main(int argc, char**) {
                 (width == 283 && height == 178) : (width == 425 && height == 267));
         }
         std::cout << "Anonymous FogPlay WebP + JPEG + PNG HTTPS/decode/upload passed (including real PNG smaller than URL dimensions).\n";
+    }
+    if (argc > 1 && std::string(argv[1]) == "--live-vk") {
+        fog::ArtworkCache cache;
+        const std::string missing = "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/fogplay-nx-absent-diagnostic-fixture.jpeg";
+        failNextArtworkDownload = true;
+        assert(cache.request(missing));
+        const auto missingDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+        while (!cache.exhausted({missing}) && std::chrono::steady_clock::now() < missingDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(cache.exhausted({missing}));
+        const std::vector<std::string> urls{
+            "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/51efc6ee-4ba9-40db-aa3d-192536506053.jpeg",
+            "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/cbd44253-affa-4bab-8194-01e0ab601c43.jpeg",
+            "https://vkplay.ru/hotbox/showcase/gamelocale/picture_horizontal/d0749c15-7857-42eb-b39d-b1c471b784eb.jpeg",
+            "https://vkplay.ru/hotbox/showcase/gamelocaledraft/picture_horizontal/12513416-b57e-4fb7-a36b-b6d547ff3de7.jpg"};
+        for (const auto& url : urls) {
+            assert(cache.request(url));
+            SDL_Texture* texture = nullptr;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (!texture && std::chrono::steady_clock::now() < deadline) {
+                cache.update(renderer); texture = cache.get(url);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            std::string diagnostic;
+            assert(cache.pollDiagnostic(diagnostic, true));
+            std::cout << diagnostic << '\n';
+            const auto stats = sourceDiagnostic(diagnostic, 3);
+            assert(stats.find("downloadError=1 curl=0 http=200 errorCurl=7 errorHttp=0") != std::string::npos);
+            assert(stats.find("decodeError=0") != std::string::npos);
+            assert(stats.find("uploadError=0") != std::string::npos);
+            assert(texture);
+            int width = 0, height = 0;
+            assert(SDL_QueryTexture(texture, nullptr, nullptr, &width, &height) == 0);
+            assert(width == 626 && height == 352);
+        }
+        std::string diagnostic;
+        assert(!cache.pollDiagnostic(diagnostic, true));
+        std::cout << "Anonymous VK Steam/all-launchers/virtual-PC/draft JPEG HTTPS/decode/texture passed, 4 x 626x352.\n";
     }
     SDL_DestroyRenderer(renderer);
     SDL_FreeSurface(surface);

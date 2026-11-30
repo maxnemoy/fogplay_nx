@@ -27,10 +27,11 @@ public:
         std::unique_ptr<PairedCheckoutJournal> journal;
     };
     enum class AuthScope { All, Mts, FogHub };
-    enum class Operation { ListSessions, Adopt, Recover, MtsCreate, MtsPoll, SessionStop, CheckoutStop,
-        ManualResolution, PairedCreate, PairedPoll, PairedStop, TransportInspection, QualityInspection };
+    enum class Operation { ListSessions, Adopt, StopExistingPaired, Recover, MtsCreate, MtsPoll, SessionStop, CheckoutStop,
+        ManualResolution, PairedManualResolution, PairedCreate, PairedPoll, PairedStop, TransportInspection, QualityInspection };
     struct Admission { bool busy = false, exiting = false, focused = true; };
-    struct ListSessions {};
+    struct ListSessions { ProviderId provider = ProviderId::Mts; };
+    struct StopExistingPaired { RentalId rental; EntityId computer; };
     struct Adopt { RentalId rental; EntityId computer; };
     struct Recover {};
     struct MtsCreate { StartRentalRequest request; };
@@ -41,7 +42,7 @@ public:
     struct PairedPoll {};
     struct InspectTransport { RentalId expected; };
     struct InspectQuality { RentalId expected; };
-    using Request = std::variant<ListSessions, Adopt, Recover, MtsCreate, MtsPoll, Stop,
+    using Request = std::variant<ListSessions, Adopt, StopExistingPaired, Recover, MtsCreate, MtsPoll, Stop,
         ManualResolution, PairedCreate, PairedPoll, InspectTransport, InspectQuality>;
     struct PairedView {
         PairedCheckoutState state = PairedCheckoutState::Idle;
@@ -55,6 +56,7 @@ public:
     struct State {
         bool pending = false, durablePending = false, launchReserved = false;
         bool pairedSupported = false, pairedPending = false, checkoutPending = false;
+        bool pairedManualResolution = false;
         bool sessionPending = false, sessionOwned = false, journalFault = false;
         bool mtsAuthenticated = false, pairedAuthenticated = false;
         CheckoutResult checkout;

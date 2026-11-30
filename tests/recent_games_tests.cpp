@@ -126,6 +126,15 @@ int main() {
         assert(providers.remember(game(1)) && providers.remember(other));
         fog::RecentGames restored(providerPath);assert(restored.load() && restored.items().size()==2);
         assert(restored.items()[0].id.provider==fog::ProviderId::FogHub && restored.items()[1].id.provider==fog::ProviderId::Mts);
+        for (int id = 2; id <= 7; ++id) {
+            auto next = game(id);
+            next.id.provider = fog::ProviderId::FogHub;
+            assert(providers.remember(next));
+        }
+        assert(restored.load());
+        assert(restored.items(fog::ProviderId::Mts).size() == 1);
+        assert(restored.items(fog::ProviderId::FogHub).size() == fog::RecentGames::Limit);
+        assert(restored.items(fog::ProviderId::FogHub).front().id.value == "7");
         assert(Json::parse(read(providerPath)).at("version")==2);
     }
     {

@@ -23,19 +23,23 @@ struct Auth {
 struct Account {std::string provider;int profile(){calls.push_back(provider+".profile");return 1;}};
 struct Provider {Auth auth_{"FH"};Account account_{"FH"};Auth& auth(){return auth_;}Account& account(){return account_;}};
 struct ApplicationController {
-    Auth auth_{"MTS"};Account account_{"MTS"};
+    Provider mts_{Auth{"MTS"},Account{"MTS"}};
+    Auth& auth_=mts_.auth_;
+    fog::ProviderId selected = fog::ProviderId::Mts;
+    Provider* providerServices(fog::ProviderId id) {return id == fog::ProviderId::Mts ? &mts_ : pairedServices_.get();}
     std::unique_ptr<Provider> pairedServices_=std::make_unique<Provider>();
     rental_test::Fixture rentals;
     void pairedPending(){rentals.disk.paired={{fog::ProviderId::FogHub,rental_test::id(fog::ProviderId::FogHub,"account"),rental_test::id(fog::ProviderId::FogHub,"computer"),rental_test::id(fog::ProviderId::FogHub,"rental"),fog::PairedCheckoutPhase::StopRequested,true,true},true,false};rentals.reset();}
     void sessionPending(){rentals.disk.session={rental_test::id(fog::ProviderId::Mts,"rental"),true,false,{}};rentals.reset();}
     void checkoutPending(){rentals.disk.checkout={fog::CheckoutJournalRecord{rental_test::id(fog::ProviderId::Mts,"account"),rentals.order(),rental_test::id(fog::ProviderId::Mts,"order"),{},{},false},true,false,{}};rentals.reset();}
-    RestoredProviders restoreProviders(Owner::AuthScope scope);
-    RestoredProviders restoreProviders(){return restoreProviders(rentals.owner->recoveryAuthScope());}
+    RestoredProviders restoreProviders(Owner::AuthScope scope, fog::ProviderId selected);
+    RestoredProviders restoreProviders(){return restoreProviders(rentals.owner->recoveryAuthScope(), selected);}
 };
 '''+method+r'''
 void expect(const std::vector<std::string>& expected){assert(calls==expected);calls.clear();}
 int main(){
-    {ApplicationController app;auto result=app.restoreProviders();expect({"MTS.restore","FH.restore","MTS.profile","FH.profile"});assert(result.mts&&result.foghub&&result.mtsProfile&&result.foghubProfile);}
+    {ApplicationController app;auto result=app.restoreProviders();expect({"MTS.restore","MTS.profile"});assert(result.mts&&!result.foghub&&result.mtsProfile&&!result.foghubProfile);}
+    {ApplicationController app;app.selected=fog::ProviderId::FogHub;auto result=app.restoreProviders();expect({"FH.restore","FH.profile"});assert(result.foghub&&!result.mts&&result.foghubProfile&&!result.mtsProfile);}
     {ApplicationController app;app.pairedPending();app.restoreProviders();expect({"FH.restore"});}
     {ApplicationController app;app.sessionPending();app.restoreProviders();expect({"MTS.restore"});}
     {ApplicationController app;app.checkoutPending();app.restoreProviders();expect({"MTS.restore"});}

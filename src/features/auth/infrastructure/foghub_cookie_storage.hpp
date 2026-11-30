@@ -11,6 +11,7 @@ struct SavedCookies {
     // Verified login identity, including its "login:" prefix; never a backend ID.
     std::string account;
     std::vector<std::string> cookies;
+    std::string bearerToken{};
 };
 
 class CookieStore {
@@ -21,7 +22,7 @@ public:
     virtual void clear() = 0;
 };
 
-// File diagnostics contain neither paths nor cookie/account contents.
+// File diagnostics contain neither paths nor sign-in data.
 // Cookie domain and Netscape syntax validation belongs to WebTransport.
 std::unique_ptr<CookieStore> makeCookieStore(const std::string& path);
 

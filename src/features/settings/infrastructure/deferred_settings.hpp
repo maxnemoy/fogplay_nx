@@ -13,7 +13,7 @@
 #include <utility>
 
 namespace fog::settings {
-enum class Key : std::size_t { Video, Connection, Controller, Rumble, Count };
+enum class Key : std::size_t { Video, Connection, Controller, Rumble, GameProvider, Count };
 
 // Optional preferences only. Rental journals and authentication retain their
 // synchronous durability contracts. The owner submits immutable value copies;

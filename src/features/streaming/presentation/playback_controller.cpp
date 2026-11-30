@@ -7,6 +7,8 @@
 #include "features/streaming/domain/stick_deadzone.hpp"
 #include "core/constants/stage1_options.hpp"
 #include "features/playstation/domain/controller.hpp"
+#include "features/vkplay/infrastructure/vk_stream.hpp"
+#include "core/constants/resources.hpp"
 
 namespace uiText = ::fog::constants::ui;
 namespace fogplay {
@@ -25,11 +27,23 @@ std::string ApplicationController::playbackTimings(bool takeLogTiming) const {
     return stream::telemetry::playbackText(playbackSnapshot(player_.timingsSnapshot(),takeLogTiming));
 }
 std::unique_ptr<stream::StreamingClient> ApplicationController::create(fog::ProviderId provider) {
+    if (provider == fog::ProviderId::VkPlay && vkPlay_ && !vkPlay_->playUrl.empty()) {
+        if (!vkPlay_->session.pending || vkPlay_->session.pending->phase != fog::vkplay::LaunchPhase::Running)
+            throw std::runtime_error("VK Play stream has no running session intent");
+        auto receipt = std::make_shared<fog::vkplay::StopReceipt>(++vkPlay_->streamGeneration, *vkPlay_->session.pending);
+        auto client = std::make_unique<stream::VkStreamingClient>(vkPlay_->playUrl,
+            fog::constants::resources::VkPlayStreamCertificateBundle, receipt);
+        vkPlay_->stopReceipt = std::move(receipt);
+        return client;
+    }
     auto* services = providerServices(provider);
     if (!services) throw std::runtime_error("Stream provider unavailable; stopping rental");
     return services->stream();
 }
 Player::Admission ApplicationController::playerAdmission() const {
+    if (vkPlayOwnsStream()) return {
+        screen_ == Screen::Streaming && appletGetFocusState() == AppletFocusState_InFocus,
+        vkPlay_->stopping,shutdownDone_ || exitAfterStop_,false,true,false};
     return {screen_ == Screen::Streaming && appletGetFocusState() == AppletFocusState_InFocus,
         rentalSession_.requested(),shutdownDone_ || exitAfterStop_,pending_.valid(),
         rentalSession_.state().pending,rentalSession_.state().pairedPending};
@@ -45,7 +59,8 @@ void ApplicationController::transportStarting(stream::ControllerProfile profile,
 }
 void ApplicationController::transportPumped(stream::StreamInputSink&) {
     retryMouseReleases(); retryKeyReleases(); pumpTypedText(); retryGamepadRelease();
-    if (player_.snapshot().provider == fog::ProviderId::FogHub) overlay_.setVideoChangesEnabled(player_.snapshot().ready);
+    const auto playback = player_.snapshot();
+    if (playback.provider == fog::ProviderId::FogHub) overlay_.setVideoChangesEnabled(playback.ready);
 }
 void ApplicationController::videoSuspended(fog::stream::VideoSuspension reason) {
     if (reason != fog::stream::VideoSuspension::InputFreeze) loopTiming_.suspendPresentation();
@@ -79,11 +94,15 @@ void ApplicationController::pollTransportTeardown() {
 void ApplicationController::applyPlayerEffects() {
     while (const auto effect = player_.takeEffect()) {
         if (const auto* stop = std::get_if<Player::StopRequired>(&*effect)) {
-            rentalSession_.request(); beginFinish(Player::stopReasonName(stop->reason));
+            if (vkPlayOwnsStream()) stopVkPlay();
+            else { rentalSession_.request(); beginFinish(Player::stopReasonName(stop->reason)); }
         } else {
             const auto& inspection = std::get<Player::InspectionNeeded>(*effect);
             bool admitted = false;
             try {
+                if (inspection.expected.provider == fog::ProviderId::VkPlay) {
+                    player_.inspectionDispatchFailed(); continue;
+                }
                 admitted = inspection.purpose == Player::Purpose::Transport ?
                     startRental(fog::RentalSessionCoordinator::InspectTransport{inspection.expected}) :
                     startRental(fog::RentalSessionCoordinator::InspectQuality{inspection.expected});
@@ -131,9 +150,10 @@ void ApplicationController::applyPlayerEvents() {
                 overlay_.setProvider(playback.provider); overlay_.setVideoChangesEnabled(playback.provider == fog::ProviderId::Mts);
                 overlay_.setVideoSettings(playback.activeVideo); overlay_.setSaveStatus(videoSaveStatus_);
                 diagnostic(std::string("Controller profile: ")+(playback.controller==stream::ControllerProfile::DualSense?"dualsense; PlayStation touch/motion enabled":"xbox")+
-                    "; provider="+(playback.provider==fog::ProviderId::Mts?"mts":"moonlight"));
-                diagnostic(playback.provider==fog::ProviderId::Mts?std::string("Transport ICE policy: ")+(playback.relay?"relay":"all"):"Moonlight direct transport; RTC relay policy unavailable");
-                if(playback.progress.workers)diagnostic(std::string(playback.provider==fog::ProviderId::Mts?"MTS":"FH")+" media workers started: independent video/audio; paced presentation fps="+std::to_string(playback.framesPerSecond));
+                    "; provider="+(playback.provider==fog::ProviderId::Mts?"mts":playback.provider==fog::ProviderId::VkPlay?"vkplay":"moonlight"));
+                diagnostic(playback.provider==fog::ProviderId::Mts?std::string("Transport ICE policy: ")+(playback.relay?"relay":"all"):
+                    playback.provider==fog::ProviderId::VkPlay?"VK Play WebRTC: direct ICE; H264":"Moonlight direct transport; RTC relay policy unavailable");
+                if(playback.progress.workers)diagnostic(std::string(playback.provider==fog::ProviderId::Mts?"MTS":playback.provider==fog::ProviderId::VkPlay?"VK":"FH")+" media workers started: independent video/audio; paced presentation fps="+std::to_string(playback.framesPerSecond));
                 if(playback.provider==fog::ProviderId::Mts)diagnostic("Stage3 options mts_media_workers="+std::to_string(playback.mtsMediaWorkers));
                 break;
             }
@@ -170,10 +190,10 @@ void ApplicationController::pumpStream(PadState& pad,u64 held,u64 down) {
     inputSuspensionStats_.observe(fog::stage1::inputFreezeGate ? playback.suspension : stream::InputSuspension{},
         static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
     inputFreezeWaiting_=fog::stage1::inputFreezeGate && playback.suspension.suspended();
-    if (fog::stage1::earlyInput) sendStreamInput(pad,held,overlayHandled);
+    if (fog::stage1::earlyInput) sendStreamInput(pad,held,overlayHandled,playback);
     player_.media(refreshSlot);
     applyPlayerEvents(); applyPlayerEffects();
-    if (!fog::stage1::earlyInput) sendStreamInput(pad,held,overlayHandled);
+    if (!fog::stage1::earlyInput) sendStreamInput(pad,held,overlayHandled,player_.snapshot());
 }
 
 void ApplicationController::emitPendingFinalPsTelemetry() noexcept {
@@ -215,8 +235,9 @@ void ApplicationController::startStream(const fog::RentalId& rental, bool create
         artwork_.setPaused(true);
         steamArtwork_.setPaused(true);
     }
-    streamPlayStation_ = (rental.provider == fog::ProviderId::Mts && fog::isPlayStationComputerId(computer)) ||
-        controllerSettings_.profile == ::stream::ControllerProfile::DualSense;
+    streamPlayStation_ = rental.provider != fog::ProviderId::VkPlay &&
+        ((rental.provider == fog::ProviderId::Mts && fog::isPlayStationComputerId(computer)) ||
+        controllerSettings_.profile == ::stream::ControllerProfile::DualSense);
     latency_.cancel();
     recentLaunch_.stream(createdFromCatalog);
     loopTiming_.reset(); loopTimingWindowAt_ = loopTimingLifetimeAt_ = std::chrono::steady_clock::now();
@@ -240,6 +261,10 @@ void ApplicationController::startStream(const fog::RentalId& rental, bool create
         armExitHandling();
         fog::stream::Player::Start playback;
         playback.rental = rental; playback.video = videoSettings_; playback.connection = connectionSettings_;
+        if (rental.provider == fog::ProviderId::VkPlay) {
+            playback.video.codec = ::stream::VideoCodec::H264;
+            playback.video.quality = 0; playback.video.keyframeSeconds = 0;
+        }
         playback.controller = streamPlayStation_ ? stream::ControllerProfile::DualSense : stream::ControllerProfile::Xbox;
         const auto result = player_.start(std::move(playback), playerAdmission());
         applyPlayerEvents(); applyPlayerEffects();
@@ -249,8 +274,8 @@ void ApplicationController::startStream(const fog::RentalId& rental, bool create
         diagnostic("Stream connection requested; recovery journal saved.");
     } catch (...) { beginFinish(); throw; }
 }
-void ApplicationController::sendStreamInput(PadState& pad, u64 held, bool overlayHandled) {
-    const auto playback = player_.snapshot();
+void ApplicationController::sendStreamInput(PadState& pad, u64 held, bool overlayHandled,
+        const fog::stream::Player::Snapshot& playback) {
     auto* sink = player_.inputSink();
     if (screen_ != Screen::Streaming || rentalSession_.requested() || exitAfterStop_ || !sink || !playback.media) return;
     const auto now = std::chrono::steady_clock::now();
@@ -319,8 +344,14 @@ void ApplicationController::report(fog::stream::PlayerDiagnosticPhase phase,cons
             diagnostic(detail,2048);
         }
         const auto playback=(phase==Phase::Final||phase==Phase::Metrics)?playbackSnapshot(captured.playback,phase==Phase::Metrics):captured.playback;
-        diagnostics::diagnosticPlayer(elapsed,phase,captured,playback,{inputSuspensionStats_,static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),fog::stage1::inputFreezeGate,streamPlayStation_,(phase==Phase::Final||phase==Phase::Metrics)?rumble_.captureTelemetry():stream::telemetry::rumble::Snapshot{}});
+        const auto& media = captured.mediaTelemetry;
+        const auto after = frameTraceInstance_ == media.mediaInstance ? frameTraceSequence_ : 0;
+        const bool accepted = diagnostics::diagnosticPlayer(elapsed,phase,captured,playback,{inputSuspensionStats_,static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),fog::stage1::inputFreezeGate,streamPlayStation_,(phase==Phase::Final||phase==Phase::Metrics)?rumble_.captureTelemetry():stream::telemetry::rumble::Snapshot{},after});
+        if (accepted && (phase == Phase::Final || phase == Phase::Metrics)) {
+            frameTraceInstance_ = media.mediaInstance;
+            frameTraceSequence_ = media.latency.frameTrace.sequence;
+        }
         if(phase==Phase::Final||phase==Phase::Metrics)logOutputTimings(phase==Phase::Final);
         if(phase==Phase::Metrics)presentTiming_={};
     } catch (...) {} // Diagnostics never interrupt rental cleanup.

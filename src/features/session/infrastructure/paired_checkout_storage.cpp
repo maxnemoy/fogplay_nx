@@ -18,6 +18,7 @@ const char* providerName(ProviderId provider) {
     switch (provider) {
     case ProviderId::Mts: return "mts";
     case ProviderId::FogHub: return "foghub";
+    case ProviderId::VkPlay: break; // VK owns a separate launch journal.
     }
     throw JournalError("Invalid paired journal provider");
 }

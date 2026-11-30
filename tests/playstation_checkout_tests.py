@@ -62,15 +62,24 @@ std::vector<Computer> fetchPlayStationComputers() {
 constexpr int AppletFocusState_InFocus=1;
 int focusState=AppletFocusState_InFocus;
 int appletGetFocusState() { return focusState; }
-enum class Screen { Details, PlayStationDetails, PlayStation, Consent, Checkout, Recovery };
+enum class Screen { Details, PlayStationDetails, PlayStation, Consent, Checkout, Recovery, Computers };
 enum class Task { VerifyMtsOffer, VerifyPairedOffer };
 struct ApplicationController {
 
     RentalSessionUiFake rentalSession_;
     Screen screen_ = Screen::PlayStationDetails, loginReturn_ = Screen::Details;
     bool selectedPlayStation_=false, ownSteam_=true, exitAfterStop_=false;
+    bool vkBlocked=false;
+    bool vkPlayBlocksLaunch()const{return vkBlocked;}
     struct Auth { bool signedIn=true; bool authenticated() const { return signedIn; } } auth_;
-    struct Catalog { auto playStationComputers() { return fog::fetchPlayStationComputers(); } } catalogRepository_;
+    struct Catalog {
+        auto playStationComputers() { return fog::fetchPlayStationComputers(); }
+        std::optional<fog::Computer> computer(const fog::EntityId& id) {
+            const auto rows = fog::fetchPlayStationComputers();
+            for (const auto& row : rows) if (row.id == id) return row;
+            return {};
+        }
+    } catalogRepository_;
     struct Paired { int calls=0; void create(const fog::StartRentalRequest&) { ++calls; } };
     std::shared_ptr<Paired> paired_=std::make_shared<Paired>();
     struct Provider {
@@ -81,6 +90,7 @@ struct ApplicationController {
     };
     std::shared_ptr<Provider> pairedServices_=std::make_shared<Provider>();
     bool ratingFocusLost_=false;
+    fog::ProviderId selectedProvider_=fog::ProviderId::Mts;
     fog::ProviderId loginProvider_=fog::ProviderId::Mts;
     struct Checkout {
         int calls=0;
@@ -105,6 +115,7 @@ struct ApplicationController {
     void diagnostic(const std::string& message) { diagnostics.push_back(message); }
     void checkStorage() { storageChecked=true; }
     void armExitHandling() { armed=true; }
+    void loadComputers() { screen_ = Screen::Computers; }
     void loadPlayStation() { ++refreshes; screen_=Screen::PlayStation; }
     bool start(Task,std::function<TaskResult()> work) { worker=std::move(work); return true; }
     fog::RentalSessionCoordinator::Admission rentalAdmission() const {return {bool(worker),exitAfterStop_,focusState==AppletFocusState_InFocus};}
@@ -160,17 +171,30 @@ ApplicationController fixture(int id=11573) {
 ApplicationController foghubFixture() {
     auto app=fixture();
     app.rentalSession_.snapshot.pairedSupported=true;
-    auto& pc=app.playStationComputers_.front();
+    app.computers_ = app.playStationComputers_;
+    app.selectedProvider_=fog::ProviderId::FogHub;
+    app.selectedGameId_={fog::ProviderId::FogHub,"95"};
+    app.screen_=Screen::Details;
+    auto& pc=app.computers_.front();
     pc.id={fog::ProviderId::FogHub,"1838"}; pc.name="f4bX8"; pc.offerId={}; pc.availability=fog::Availability::Online;
-    fog::currentOffers=app.playStationComputers_;
+    fog::currentOffers=app.computers_;
     return app;
 }
 int main() {
+    {
+        auto app=fixture();app.vkBlocked=true;app.createSession();
+        assert(!app.worker&&!app.armed&&!app.rentalSession_.state().pending);
+        auto paired=foghubFixture();paired.vkBlocked=true;paired.createPairedSession(paired.computers_.front());
+        assert(!paired.worker&&!paired.armed&&!paired.rentalSession_.state().pending);
+    }
     {
         auto app=foghubFixture(); app.playStationLoadedAt_={}; app.createSession();
         assert(app.armed && app.worker && app.rentalSession_.state().pending && !app.selectedPlayStation_);
         const auto verified=app.worker(); app.worker={};
         assert(std::holds_alternative<VerifiedOffer>(verified) && app.paired_->calls==0 && app.checkout_.calls==0);
+        const auto order = std::get<VerifiedOffer>(verified).request;
+        assert(order.gameId == app.selectedGameId_ && order.computerId == app.computers_.front().id);
+        assert(order.expectedHourlyPrice && order.expectedHourlyPrice->minorUnits == 4900);
         app.acceptPairedResult(verified);
         assert(app.worker && app.rentalSession_.state().pending && app.rentalSession_.state().launchReserved);
         app.worker();
@@ -189,7 +213,7 @@ int main() {
     for(int mutation=0;mutation<4;++mutation) {
         auto app=foghubFixture(); app.createSession();
         if(mutation==0) fog::currentOffers.front().availability=fog::Availability::Busy;
-        if(mutation==1) fog::currentOffers.front().price="55";
+        if(mutation==1) fog::currentOffers.front().hourlyPrice->currency="USD";
         if(mutation==2) fog::currentOffers.front().hourlyPrice->minorUnits=5500;
         if(mutation==3) fog::currentOffers.clear();
         const auto changed=app.worker(); app.worker={};
@@ -203,9 +227,9 @@ int main() {
     }
     for(int invalid=0;invalid<3;++invalid) {
         auto app=foghubFixture();
-        if(invalid==0) app.playStationComputers_.front().hourlyPrice.reset();
-        if(invalid==1) app.playStationComputers_.front().availability=fog::Availability::Busy;
-        if(invalid==2) app.playStationComputers_.front().launchable=false;
+        if(invalid==0) app.computers_.front().hourlyPrice.reset();
+        if(invalid==1) app.computers_.front().availability=fog::Availability::Busy;
+        if(invalid==2) app.computers_.front().launchable=false;
         app.createSession(); assert(!app.worker && !app.armed && app.checkout_.calls==0 && app.paired_->calls==0);
     }
     for (const int id : {11573,13025,7705,5632,5510}) {

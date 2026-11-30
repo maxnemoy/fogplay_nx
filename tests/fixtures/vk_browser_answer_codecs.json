@@ -1,0 +1,213 @@
+{
+  "source": "game-running-sanitized.json, peer 3, setRemoteDescription, 122667 ms",
+  "codecs": [
+    {
+      "pt": 118,
+      "codec": "H264",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": "118",
+      "feedback": "goog-remb"
+    },
+    {
+      "pt": "118",
+      "feedback": "transport-cc"
+    },
+    {
+      "pt": "118",
+      "feedback": "ccm fir"
+    },
+    {
+      "pt": "118",
+      "feedback": "nack"
+    },
+    {
+      "pt": "118",
+      "feedback": "nack pli"
+    },
+    {
+      "pt": 118,
+      "fmtp": {
+        "level-asymmetry-allowed": "1",
+        "packetization-mode": "1",
+        "profile-level-id": "64001f"
+      }
+    },
+    {
+      "pt": 116,
+      "codec": "H264",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": "116",
+      "feedback": "goog-remb"
+    },
+    {
+      "pt": "116",
+      "feedback": "transport-cc"
+    },
+    {
+      "pt": "116",
+      "feedback": "ccm fir"
+    },
+    {
+      "pt": "116",
+      "feedback": "nack"
+    },
+    {
+      "pt": "116",
+      "feedback": "nack pli"
+    },
+    {
+      "pt": 116,
+      "fmtp": {
+        "level-asymmetry-allowed": "1",
+        "packetization-mode": "1",
+        "profile-level-id": "4d001f"
+      }
+    },
+    {
+      "pt": 102,
+      "codec": "H264",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": "102",
+      "feedback": "goog-remb"
+    },
+    {
+      "pt": "102",
+      "feedback": "transport-cc"
+    },
+    {
+      "pt": "102",
+      "feedback": "ccm fir"
+    },
+    {
+      "pt": "102",
+      "feedback": "nack"
+    },
+    {
+      "pt": "102",
+      "feedback": "nack pli"
+    },
+    {
+      "pt": 102,
+      "fmtp": {
+        "level-asymmetry-allowed": "1",
+        "packetization-mode": "1",
+        "profile-level-id": "42001f"
+      }
+    },
+    {
+      "pt": 108,
+      "codec": "H264",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": "108",
+      "feedback": "goog-remb"
+    },
+    {
+      "pt": "108",
+      "feedback": "transport-cc"
+    },
+    {
+      "pt": "108",
+      "feedback": "ccm fir"
+    },
+    {
+      "pt": "108",
+      "feedback": "nack"
+    },
+    {
+      "pt": "108",
+      "feedback": "nack pli"
+    },
+    {
+      "pt": 108,
+      "fmtp": {
+        "level-asymmetry-allowed": "1",
+        "packetization-mode": "1",
+        "profile-level-id": "42e01f"
+      }
+    },
+    {
+      "pt": 103,
+      "codec": "rtx",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": 103,
+      "fmtp": {
+        "apt": "102"
+      }
+    },
+    {
+      "pt": 109,
+      "codec": "rtx",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": 109,
+      "fmtp": {
+        "apt": "108"
+      }
+    },
+    {
+      "pt": 117,
+      "codec": "rtx",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": 117,
+      "fmtp": {
+        "apt": "116"
+      }
+    },
+    {
+      "pt": 119,
+      "codec": "rtx",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": 119,
+      "fmtp": {
+        "apt": "118"
+      }
+    },
+    {
+      "pt": 122,
+      "codec": "red",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": 123,
+      "codec": "rtx",
+      "rate": 90000,
+      "channels": 1
+    },
+    {
+      "pt": 123,
+      "fmtp": {
+        "apt": "122"
+      }
+    },
+    {
+      "pt": 124,
+      "codec": "ulpfec",
+      "rate": 90000,
+      "channels": 1
+    }
+  ]
+}

@@ -156,6 +156,25 @@ void validationBounds() {
     fails([] { makeCookieStore(std::string("secret\0suffix", 13)); });
 }
 
+void bearerRoundTrip() {
+    Temporary temporary;
+    auto store = makeCookieStore(temporary.path());
+    const SavedCookies auth{fixture.account, {}, "encoded.fixture-token"};
+    store->save(auth);
+    const auto original = contents(temporary.path());
+    const auto data = Json::parse(original);
+    assert(data.at("version") == 2 && !data.contains("cookies"));
+    const auto restored = store->load();
+    assert(restored && restored->account == auth.account && restored->bearerToken == auth.bearerToken && restored->cookies.empty());
+    for (const auto* invalid : {"injected\r\nheader", "=abc", "abc=def"}) {
+        fails([&] { store->save({auth.account, {}, invalid}); });
+        assert(contents(temporary.path()) == original);
+    }
+    fails([&] { store->save({auth.account, fixture.cookies, auth.bearerToken}); });
+    store->clear();
+    assert(!store->load());
+}
+
 void recoveryAndClear() {
     Temporary temporary;
     auto store = makeCookieStore(temporary.path());
@@ -254,6 +273,7 @@ int main() {
     roundtrip();
     invalidSchema();
     validationBounds();
+    bearerRoundTrip();
     recoveryAndClear();
     fileSafety();
     std::cout << "FogHub cookie storage tests passed\n";

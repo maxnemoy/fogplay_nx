@@ -27,7 +27,7 @@ int main() {
           check(c.screen_ == Screen::SessionRating && c.pending_.valid(),"bounded read-only load keeps ordinary busy input behavior");
           c.completeSessionRatingLoad(std::get<std::optional<fog::SessionRatingForm>>(c.join()));
           c.inputSessionRating(HidNpadButton_B);
-          check(c.screen_ == Screen::PlayStation && c.service.repository.sends == 0,"Back works after load and never posts"); }
+          check(c.screen_ == Screen::Profile && c.service.repository.sends == 0,"Back works after load and never posts"); }
         { ApplicationController c; c.service.repository.response = form();
           check(c.openSessionRating(rental()) && c.pending_.valid() && c.screen_ == Screen::SessionRating && !c.sidebar_,
               "exact finished session opens async read-only form");
@@ -51,15 +51,27 @@ int main() {
               c.service.repository.submitted.score == 2 && c.service.repository.submitted.comment == "Хорошая игра" &&
               c.rating_.state() == State::Sent,"worker sends copied exact-session draft and applies confirmation");
           c.inputSessionRating(HidNpadButton_A);
-          check(c.screen_ == Screen::PlayStation && c.dispatches == 2,"completion never auto-starts a rental"); }
+          check(c.screen_ == Screen::Profile && c.dispatches == 2,"completion never auto-starts a rental"); }
         { ApplicationController c; c.service.repository.response = form();
           check(c.openSessionRating(),"profile can explicitly discover pending rating from previous run");
           c.completeSessionRatingLoad(std::get<std::optional<fog::SessionRatingForm>>(c.join()));
           check(!c.service.repository.requested,"manual discovery does not guess a rental ID");
           c.inputSessionRating(HidNpadButton_Right); c.inputSessionRating(HidNpadButton_B);
-          check(c.screen_ == Screen::PlayStation && c.service.repository.sends == 0,"Back skips without posting");
+          check(c.screen_ == Screen::Profile && c.service.repository.sends == 0,"Back skips without posting");
           c.openSessionRating(); c.completeSessionRatingLoad(std::get<std::optional<fog::SessionRatingForm>>(c.join()));
           check(c.rating_.score() == 1,"same-session draft survives later/manual reopen"); }
+        { ApplicationController c; c.screen_ = Screen::History;
+          c.service.repository.response = form(); c.openSessionRating(rental());
+          c.completeSessionRatingLoad(std::get<std::optional<fog::SessionRatingForm>>(c.join()));
+          c.inputSessionRating(HidNpadButton_B);
+          check(c.screen_ == Screen::History && c.activeListLoads == 0 && c.service.repository.sends == 0,
+              "selected history row opens exact rating and Back restores history"); }
+        { ApplicationController c; c.screen_ = Screen::Sessions;
+          c.service.repository.response = form(); c.openSessionRating(rental());
+          c.completeSessionRatingLoad(std::get<std::optional<fog::SessionRatingForm>>(c.join()));
+          c.inputSessionRating(HidNpadButton_B);
+          check(c.screen_ == Screen::Sessions && c.activeListLoads == 1 && c.service.repository.sends == 0,
+              "rating from an active-session close returns to a refreshed list"); }
         for (int blocked=0; blocked<6; ++blocked) {
             ApplicationController c;
             if (blocked==0) c.rentalSession_.snapshot.pending=true;
@@ -104,8 +116,12 @@ int main() {
           blocked.preparationError=fog::RepositoryErrorKind::ReviewRequired;
           check(!c.offerSessionRating(blocked) && !c.pending_.valid(),"unknown blocker never falls back to another pending session");
           blocked.requiredRating=rental("exact-blocker");
-          check(c.offerSessionRating(blocked),"verified blocker opens exact target"); c.join();
-          check(c.service.repository.requested==rental("exact-blocker"),"preflight rating uses exact blocker, not latest pending"); }
+          c.screen_ = Screen::Details;
+          check(c.offerSessionRating(blocked),"verified blocker opens exact target");
+          c.completeSessionRatingLoad(std::get<std::optional<fog::SessionRatingForm>>(c.join()));
+          check(c.service.repository.requested==rental("exact-blocker"),"preflight rating uses exact blocker, not latest pending");
+          c.inputSessionRating(HidNpadButton_B);
+          check(c.screen_==Screen::Details && c.service.repository.sends==0,"rating returns to the originating FogHub computer"); }
         std::cout << "Rating production controller: " << assertions << " assertions passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

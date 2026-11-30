@@ -39,6 +39,7 @@ struct RentalSessionCoordinator::Impl {
     void refresh() {
         snapshot.pairedSupported = bool(paired);
         snapshot.pairedPending = paired && paired->unresolved();
+        snapshot.pairedManualResolution = paired && paired->canManuallyResolve();
         snapshot.checkoutPending = checkout.unresolved();
         snapshot.sessionPending = session.persistent() || !session.pendingRental().empty() || !session.journalError().empty();
         snapshot.journalFault = !session.journalError().empty();
@@ -94,7 +95,16 @@ struct RentalSessionCoordinator::Impl {
             else effects.flow = Flow::SessionRetry;
             return effects;
         }
-        const bool isPaired = operation == Operation::PairedCreate || operation == Operation::PairedPoll ||
+        if (operation == Operation::PairedManualResolution) {
+            if (snapshot.pairedPending || error) { stop.pause(); effects.flow = Flow::Paused; }
+            else {
+                stop.resolved();
+                effects.flow = Flow::ManualResolved;
+                effects.recoverNext = snapshot.durablePending;
+            }
+            return effects;
+        }
+        const bool isPaired = operation == Operation::StopExistingPaired || operation == Operation::PairedCreate || operation == Operation::PairedPoll ||
             operation == Operation::PairedStop || operation == Operation::TransportInspection || operation == Operation::QualityInspection;
         if (isPaired) {
             launch = false; publishPending();
@@ -203,13 +213,21 @@ RentalSessionCoordinator::Plan RentalSessionCoordinator::plan(Request request, A
         if (std::holds_alternative<PairedCreate>(request) && !m.paired) { cancelLaunch(); return {}; }
         return m.reserve(std::holds_alternative<MtsCreate>(request) ? Operation::MtsCreate : Operation::PairedCreate, std::move(request));
     }
+    if (const auto* selected = std::get_if<StopExistingPaired>(&request)) {
+        if (!m.paired || m.snapshot.pending || !admission.focused ||
+            selected->rental.provider != ProviderId::FogHub || selected->computer.provider != ProviderId::FogHub) return {};
+        m.stop.newRental(); m.launch = true; m.publishPending();
+        return m.reserve(Operation::StopExistingPaired, std::move(request));
+    }
     if (std::holds_alternative<Adopt>(request)) {
+        if (std::get<Adopt>(request).rental.provider != ProviderId::Mts) return {};
         if (m.snapshot.pending || !admission.focused) return {};
         m.stop.newRental(); m.launch = true; m.publishPending();
         return m.reserve(Operation::Adopt, std::move(request));
     }
-    if (std::holds_alternative<ListSessions>(request)) {
-        if (m.snapshot.pending) return {};
+    if (const auto* list = std::get_if<ListSessions>(&request)) {
+        if (m.snapshot.pending || (list->provider != ProviderId::Mts &&
+            (list->provider != ProviderId::FogHub || !m.pairedRepository))) return {};
         return m.reserve(Operation::ListSessions, std::move(request));
     }
     if (std::holds_alternative<MtsPoll>(request)) {
@@ -217,6 +235,10 @@ RentalSessionCoordinator::Plan RentalSessionCoordinator::plan(Request request, A
         return m.reserve(Operation::MtsPoll, std::move(request));
     }
     if (std::holds_alternative<ManualResolution>(request)) {
+        if (m.snapshot.pairedManualResolution && admission.focused) {
+            if (!m.snapshot.pairedAuthenticated) return {PlanStatus::NeedsSignIn, std::nullopt};
+            return m.reserve(Operation::PairedManualResolution, std::move(request));
+        }
         if (m.snapshot.pairedPending || !m.snapshot.checkoutPending) return {};
         return m.reserve(Operation::ManualResolution, std::move(request));
     }
@@ -229,8 +251,11 @@ RentalSessionCoordinator::WorkerResult RentalSessionCoordinator::execute(const W
     auto& m = *impl_;
     const auto& request = work.request_;
     switch (work.operation_) {
-        case Operation::ListSessions: return {work.serial_, work.operation_, m.mts.activeSessions()};
-        case Operation::Adopt: { const auto& value = std::get<Adopt>(request); m.session.adopt(value.rental); return {work.serial_, work.operation_, Adopted{value.rental, value.computer}}; }
+        case Operation::ListSessions: {
+            auto& repository = std::get<ListSessions>(request).provider == ProviderId::FogHub ? *m.pairedRepository : m.mts;
+            return {work.serial_, work.operation_, repository.activeSessions()};
+        }
+        case Operation::Adopt: { const auto& value = std::get<Adopt>(request); m.session.adopt(value.rental,true); return {work.serial_, work.operation_, Adopted{value.rental, value.computer}}; }
         case Operation::Recover: return {work.serial_, work.operation_, Matched{m.session.recoverMatchingSession()}};
         case Operation::MtsCreate: return {work.serial_, work.operation_, m.checkout.create(std::get<MtsCreate>(request).request)};
         case Operation::MtsPoll: return {work.serial_, work.operation_, m.checkout.poll(std::get<MtsPoll>(request).manual)};
@@ -241,6 +266,11 @@ RentalSessionCoordinator::WorkerResult RentalSessionCoordinator::execute(const W
     }
     if (!m.paired) throw std::logic_error("Paired operation is unavailable");
     switch (work.operation_) {
+        case Operation::PairedManualResolution: return {work.serial_, work.operation_, pairedView(m.paired->acknowledgeManualResolution())};
+        case Operation::StopExistingPaired: {
+            const auto& selected = std::get<StopExistingPaired>(request);
+            return {work.serial_, work.operation_, pairedView(m.paired->stopExisting(selected.rental, selected.computer))};
+        }
         case Operation::PairedCreate: return {work.serial_, work.operation_, pairedView(m.paired->create(std::get<PairedCreate>(request).request))};
         case Operation::PairedPoll: case Operation::QualityInspection: return {work.serial_, work.operation_, pairedView(m.paired->poll())};
         case Operation::TransportInspection: return {work.serial_, work.operation_, pairedView(m.paired->inspectForResume())};
@@ -265,7 +295,7 @@ void RentalSessionCoordinator::externalServiceTaskJoined() {
 }
 void RentalSessionCoordinator::dispatchFailed() noexcept {
     const bool unsubmittedLaunch = impl_->active && (impl_->active->operation_ == Operation::MtsCreate ||
-        impl_->active->operation_ == Operation::PairedCreate || impl_->active->operation_ == Operation::Adopt);
+        impl_->active->operation_ == Operation::PairedCreate || impl_->active->operation_ == Operation::StopExistingPaired || impl_->active->operation_ == Operation::Adopt);
     impl_->active.reset(); impl_->stop.dispatchFailed();
     if (unsubmittedLaunch && !impl_->snapshot.durablePending) {
         impl_->launch = false; impl_->stop.clearRequest(); impl_->publishPending();

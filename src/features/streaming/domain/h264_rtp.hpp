@@ -18,12 +18,15 @@
 namespace stream {
 class H264RtpAssembler {
 public:
-    explicit H264RtpAssembler(VideoCodec codec = VideoCodec::H264) : codec_(codec), parameters_(codec) {}
+    using AssemblyClockMs = std::uint64_t (*)();
+    explicit H264RtpAssembler(VideoCodec codec = VideoCodec::H264, AssemblyClockMs assemblyClockMs = nullptr)
+        : codec_(codec), parameters_(codec), assemblyClockMs_(assemblyClockMs) {}
     struct Frame {
         std::vector<std::byte> data;
         std::uint32_t timestamp = 0;
         std::int64_t firstSequence = 0, lastSequence = 0;
-        std::uint64_t firstPacketMs = 0;
+        std::uint64_t firstPacketMs = 0, lastPacketMs = 0;
+        std::uint64_t assembledMs = 0, assembledOrdinal = 0;
     };
     using Stats = telemetry::network::RtpCounters;
     static constexpr std::uint64_t ReorderMs = 20, RepairMs = 180, AssemblyMs = 150;
@@ -115,7 +118,7 @@ public:
             ++stats_.reordered;
         }
         observeResponse(seq, p, now, false);
-        p.firstPacketMs = receivedMs ? receivedMs : now;
+        p.receivedMs = receivedMs ? receivedMs : now;
         p.arrived = now; p.arrivalOrder = stats_.received;
         p.repairMs = nackEnabled_ ? repairMs_ : ReorderMs;
         pendingBytes_ += p.payload.size();
@@ -273,7 +276,7 @@ private:
         bool marker = false;
         std::uint64_t arrived = 0, arrivalOrder = 0, repairMs = RepairMs;
         std::vector<std::byte> payload;
-        std::uint64_t firstPacketMs = 0;
+        std::uint64_t receivedMs = 0;
     };
     static unsigned byte(std::byte b) { return std::to_integer<unsigned>(b); }
     static std::uint16_t be16(const std::byte* p) { return std::uint16_t((byte(p[0]) << 8) | byte(p[1])); }
@@ -508,11 +511,12 @@ private:
         }
         if (!active_) {
             active_ = true; timestamp_ = p.timestamp; firstSequence_ = seq; auSince_ = now; auRepair_ = false;
-            auFirstPacketMs_ = p.firstPacketMs;
+            auFirstPacketMs_ = auLastPacketMs_ = p.receivedMs;
             vcl_ = idr_ = nonIdr_ = false;
         }
         // Arrival order can differ from sequence order, especially during repair.
-        auFirstPacketMs_ = std::min(auFirstPacketMs_, p.firstPacketMs);
+        auFirstPacketMs_ = std::min(auFirstPacketMs_, p.receivedMs);
+        auLastPacketMs_ = std::max(auLastPacketMs_, p.receivedMs);
         if (!payload(p) || (p.marker && fu_)) {
             ++stats_.malformed; damage(3, seq, p.timestamp, now);
             if (p.marker) { boundary_ = true; lastTimestamp_ = p.timestamp; haveTimestamp_ = true; }
@@ -547,7 +551,9 @@ private:
         }
         lastFirst_ = firstSequence_; lastLast_ = seq;
         frameBytes_ += au_.size();
-        frames_.push_back({std::move(au_), p.timestamp, firstSequence_, seq, auFirstPacketMs_});
+        const auto assembledMs = assemblyClockMs_ ? assemblyClockMs_() : 0;
+        frames_.push_back({std::move(au_), p.timestamp, firstSequence_, seq,
+                           auFirstPacketMs_, auLastPacketMs_, assembledMs, stats_.emitted + 1});
         au_.clear(); ++stats_.emitted;
     }
     struct Request {
@@ -737,12 +743,14 @@ private:
     unsigned fuHeader_ = 0;
     std::uint32_t ssrc_ = 0, timestamp_ = 0, lastTimestamp_ = 0;
     std::int64_t expected_ = 0, firstSequence_ = 0, lastFirst_ = 0, lastLast_ = 0, gapSequence_ = 0;
-    std::uint64_t gapSince_ = 0, gapDetectedMs_ = 0, auSince_ = 0, auFirstPacketMs_ = 0;
+    std::uint64_t gapSince_ = 0, gapDetectedMs_ = 0, auSince_ = 0;
+    std::uint64_t auFirstPacketMs_ = 0, auLastPacketMs_ = 0;
     std::size_t pendingBytes_ = 0, frameBytes_ = 0, fuOffset_ = 0;
     std::map<std::int64_t, Rtp> pending_;
     std::deque<std::int64_t> recent_;
     std::vector<std::byte> au_;
     fog::detail::VideoParameters parameters_;
+    AssemblyClockMs assemblyClockMs_;
     std::deque<Frame> frames_;
     std::array<telemetry::network::RtpEvent,32> events_{};
     std::size_t eventHead_=0,eventSize_=0;

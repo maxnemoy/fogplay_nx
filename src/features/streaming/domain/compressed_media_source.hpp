@@ -26,6 +26,10 @@ struct Packet {
     // Distinct from assembled queue admission. Zero means unavailable.
     std::uint64_t firstPacketMs = 0;
     std::shared_ptr<VideoFrameCompletion> completion{};
+    // Local steady milliseconds. Zero indicates an unavailable stage.
+    std::uint64_t lastPacketMs = 0; // Latest receipt contributing to this AU.
+    std::uint64_t assembledMs = 0; // AU emitted by the RTP assembler.
+    std::uint64_t assembledOrdinal = 0; // One-based within this transport. Zero means unavailable.
 };
 // Worker-safe compressed media boundary. No input, rental, transport lifecycle
 // or diagnostic formatting authority. Owner must join consumers before teardown.

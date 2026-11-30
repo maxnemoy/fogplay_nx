@@ -4,7 +4,7 @@
 #include <utility>
 
 namespace fog {
-enum class ProviderId { Mts, FogHub };
+enum class ProviderId { Mts, FogHub, VkPlay };
 struct EntityId {
     ProviderId provider = ProviderId::Mts;
     std::string value;

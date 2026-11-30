@@ -20,6 +20,10 @@ bool ApplicationController::openSessionRating(std::optional<fog::RentalId> renta
         status_ = fog::rating::text::SignIn; return false;
     }
     if (rental && (rental->empty() || rental->provider != fog::ProviderId::FogHub)) return false;
+    if (screen_ != Screen::SessionRating)
+        ratingReturn_ = screen_ == Screen::Profile || screen_ == Screen::Details ||
+            screen_ == Screen::Computers || screen_ == Screen::History ||
+            screen_ == Screen::Sessions ? screen_ : Screen::Games;
     rating_.loading(rental);
     sidebar_ = false; screen_ = Screen::SessionRating;
     try {
@@ -50,8 +54,14 @@ void ApplicationController::submitSessionRating() {
 }
 void ApplicationController::inputSessionRating(u64 keys) {
     if (pending_.valid()) return;
+    const auto leave = [this] {
+        screen_ = ratingReturn_;
+        status_.clear();
+        if (screen_ == Screen::Sessions) loadSessions();
+    };
     if ((keys & HidNpadButton_B) && rating_.state() != fog::rating::State::Submitting) {
-        screen_ = Screen::PlayStation; status_.clear(); return;
+        leave();
+        return;
     }
     if (keys & (HidNpadButton_Up | HidNpadButton_StickLUp)) rating_.up();
     if (keys & (HidNpadButton_Down | HidNpadButton_StickLDown)) rating_.down();
@@ -70,7 +80,7 @@ void ApplicationController::inputSessionRating(u64 keys) {
         }
         case fog::rating::Action::Send: submitSessionRating(); return;
         case fog::rating::Action::Reload: openSessionRating(rating_.requestedRental()); return;
-        case fog::rating::Action::Later: screen_ = Screen::PlayStation; status_.clear(); return;
+        case fog::rating::Action::Later: leave(); return;
     }
 }
 void ApplicationController::drawSessionRating() { fog::rating::draw(ui_,rating_); }

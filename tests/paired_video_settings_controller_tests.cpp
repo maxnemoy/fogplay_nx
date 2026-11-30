@@ -178,9 +178,9 @@ static void failuresAndContracts() {
     }
     {
         ApplicationController c; edit(c); c.rental.fh.inspectionFailure = true;
-        const auto result = quality(c,2);
+        const auto result = quality(c,4);
         require(c.rental.owner->requested() && c.rental.owner->state().paired.stopRequested && (!result.resume || result.resume->status != Rental::ResumeStatus::Retry),
-            "real quality poll preserves Stage2 stop-on-inspection-error contract unlike transport inspectForResume");
+            "three transient quality reads exhaust before the existing stop-verification read, unlike transport retry scheduling");
         c.deliver(result); c.joined(); c.step();
         require(c.starts() == 1, "quality inspection outage cannot start an unverified stream");
     }

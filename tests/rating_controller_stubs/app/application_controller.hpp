@@ -13,7 +13,7 @@ inline bool ratingTestFocused = true;
 inline constexpr int AppletFocusState_InFocus = 1;
 inline int appletGetFocusState() { return ratingTestFocused ? AppletFocusState_InFocus : 0; }
 namespace fogplay {
-enum class Screen { Profile, PlayStation, SessionRating };
+enum class Screen { Profile, Games, Details, Computers, History, Sessions, SessionRating };
 enum class Task { SessionRatingLoad, SessionRatingSubmit };
 using TaskResult = std::variant<std::monostate,std::optional<fog::SessionRatingForm>,fog::SessionRatingResult>;
 struct TestUi {};
@@ -59,6 +59,7 @@ public:
     void submitSessionRating();
     void inputSessionRating(u64);
     void drawSessionRating();
+    void loadSessions() {++activeListLoads;}
     void start(Task task,std::function<TaskResult()> work) {
         if (dispatchThrows) throw std::runtime_error("synthetic dispatch failure");
         task_ = task; ++dispatches; pending_ = std::async(std::launch::deferred,std::move(work));
@@ -70,8 +71,8 @@ public:
     bool exitAfterStop_ = false, shutdownDone_ = false, sidebar_ = true;
     bool dispatchThrows = false;
     bool ratingFocusLost_ = false;
-    unsigned dispatches = 0;
-    Screen screen_ = Screen::Profile;
+    unsigned dispatches = 0, activeListLoads = 0;
+    Screen screen_ = Screen::Profile, ratingReturn_ = Screen::Games;
     Task task_ = Task::SessionRatingLoad;
     std::future<TaskResult> pending_;
     fog::rating::Presentation rating_;

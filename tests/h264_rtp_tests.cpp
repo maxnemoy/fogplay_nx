@@ -28,6 +28,7 @@ static void recover(A& a, unsigned seq, unsigned ts = 1000) {
     feed(a, seq, ts, true, {0x65,0x44});
     A::Frame f; assert(a.poll(f)); assert(f.timestamp == ts); assert(!a.waiting());
 }
+static std::uint64_t assemblyClockMs = 0;
 static void padding(A& a, unsigned seq, unsigned ts, bool marker, std::uint64_t now = 0) {
     auto p = rtp(seq, ts, marker, {}); p[0] = std::byte{0xa0};
     p.insert(p.end(), {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{4}});
@@ -35,14 +36,18 @@ static void padding(A& a, unsigned seq, unsigned ts, bool marker, std::uint64_t 
 }
 int main() {
     {
-        A a; init(a);
+        A a(stream::VideoCodec::H264, [] { return assemblyClockMs; });
+        init(a);
         const auto start = rtp(100,300,false,{0x7c,0x81,0x11});
         const auto end = rtp(101,300,true,{0x7c,0x41,0x22});
         a.receive(start.data(),start.size(),200,2,100);
         a.tick(260); // Assembly deadline starts at processing=200, not receipt=100.
         assert(!a.waiting());
+        assemblyClockMs = 262;
         a.receive(end.data(),end.size(),261,2,105);
-        A::Frame frame; assert(a.poll(frame) && frame.firstPacketMs == 100);
+        assemblyClockMs = 270;
+        A::Frame frame; assert(a.poll(frame) && frame.firstPacketMs == 100 && frame.lastPacketMs == 105);
+        assert(frame.assembledMs == 262 && frame.assembledOrdinal == 2);
         assert(a.stats().timeout == 0);
     }
 
@@ -52,10 +57,11 @@ int main() {
         // The frame must retain first network evidence at t=10, not t=90.
         feed(a,101,300,true,{0x7c,0x41,0x22},10);
         feed(a,100,300,false,{0x7c,0x81,0x11},90);
-        A::Frame f; assert(a.poll(f) && f.firstPacketMs == 10 && f.firstSequence == 100);
+        A::Frame f; assert(a.poll(f) && f.firstPacketMs == 10 && f.lastPacketMs == 90 && f.firstSequence == 100);
         feed(a,102,400,false,{0x7c,0x81,0x11},100);
         feed(a,103,400,true,{0x7c,0x41,0x22},130);
-        assert(a.poll(f) && f.firstPacketMs == 100); // New AU resets the origin.
+        assert(a.poll(f) && f.firstPacketMs == 100 && f.lastPacketMs == 130); // New AU resets the origin.
+        assert(f.assembledOrdinal == 3);
     }
     {
         A a; init(a);
@@ -71,6 +77,7 @@ int main() {
         feed(a,102,300,true,{0x7c,0x41,0x22},1); // Padding may be reordered inside a FU.
         padding(a,101,999,true,2); // Marker and unrelated timestamp are ignored.
         A::Frame f; assert(a.poll(f) && f.data.size() == 7 && f.firstSequence == 100 && f.lastSequence == 102);
+        assert(f.lastPacketMs == 1); // Padding only opens the reorder window.
         assert(!a.waiting() && a.stats().gaps == 0 && a.stats().malformed == 0 && a.stats().padding == 1);
         padding(a,101,999,true,3); assert(a.stats().duplicate == 1);
     }

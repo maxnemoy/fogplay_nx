@@ -144,6 +144,26 @@ inline std::string formatAudio(const Snapshot& value){
         n(a.clearBeforeBytes),n(a.clearAfterBytes),n(a.clearAtUs),n(a.queueObservedAtUs));
     return text.data();
 }
+inline std::string formatFrameTracePoint(const FrameTracePoint& point) {
+    return "rtp90k=" + std::to_string(point.rtpTimestamp) +
+        " seqFirst=" + std::to_string(point.firstSequence) + " seqLast=" + std::to_string(point.lastSequence) +
+        " au=" + std::to_string(point.assembledOrdinal) + " decodedFrame=" + std::to_string(point.decodedOrdinal) +
+        " decoderGeneration=" + std::to_string(point.decoderGeneration) +
+        " firstPacketMs=" + std::to_string(point.firstPacketMs) + " lastPacketMs=" + std::to_string(point.lastPacketMs) +
+        " assembledMs=" + std::to_string(point.assembledMs) + " decodeStartUs=" + std::to_string(point.decodeStartUs) +
+        " decodedUs=" + std::to_string(point.decodedUs) + " readyUs=" + std::to_string(point.readyUs) +
+        " uploadedUs=" + std::to_string(point.uploadedUs) + " presentedUs=" + std::to_string(point.presentedUs) +
+        " size=" + std::to_string(point.width) + "x" + std::to_string(point.height);
+}
+inline std::string formatFrameTrace(const FrameTraceEvent& event, std::uint64_t instance,
+                                    std::uint64_t sequence, std::uint64_t missed) {
+    const bool resized = event.previous.width != event.current.width || event.previous.height != event.current.height;
+    return "Frame trace: clock=local-steady scope=media-new-present mediaInstance=" + std::to_string(instance) +
+        " event=" + std::to_string(sequence) + " missed=" + std::to_string(missed) +
+        " gapUs=" + std::to_string(event.current.presentedUs - event.previous.presentedUs) +
+        " sizeChanged=" + std::to_string(resized) + " prev{" + formatFrameTracePoint(event.previous) +
+        "} curr{" + formatFrameTracePoint(event.current) + "}";
+}
 inline std::string formatLatency(const Snapshot& value){
     const auto& l=value.latency;
     return "videoLatency windowMs=5000 sample=completed-new-present timestampResolutionMs=1 "

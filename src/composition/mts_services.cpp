@@ -22,7 +22,7 @@ struct PublicCatalog {
 };
 class FogHubServices final : public Services {
 public:
-    FogHubServices() : transport_(fog::foghub::makeWebTransport()),
+    FogHubServices() : transport_(fog::foghub::makeGamerTransport()),
         storage_(fog::foghub::makeCookieStore(fog::constants::storage::path(fog::constants::storage::FogHubAuth))),
         session_(*transport_,*storage_,[](const std::string& message) { diagnostics::diagnostic(message); }),
         auth_(session_), account_(session_), catalog_(session_), rentals_(session_),

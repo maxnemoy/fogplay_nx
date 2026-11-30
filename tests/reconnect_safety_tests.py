@@ -36,14 +36,18 @@ assert pump.index('player_.observe(')<pump.index('handleStreamOverlay(')<pump.in
 for removed_algorithm in ('PlaybackDrainBudget','preparePresentation(','resetVideoDecoder(','startTransport('):
     assert removed_algorithm not in pump,removed_algorithm
 finish=method(rental,'void ApplicationController::beginFinish(')
+assert finish.index('if (vkPlayOwnsStream())')<finish.index('rentalSession_.request();')
+assert 'stopVkPlay(); return;' in finish
 assert finish.index('rentalSession_.request();')<finish.index('player_.cancel();')<finish.index('startRental(')
 dispatch=method(rental,'bool ApplicationController::startRental(')
+assert dispatch.index('if (launching && vkPlayBlocksLaunch())')<dispatch.index('rentalSession_.plan(')
 assert dispatch.index('rentalSession_.plan(')<dispatch.index('start(Task::RentalOperation')<dispatch.index('closeStream();')
 for target in ('SessionStop','CheckoutStop','PairedStop'):assert 'Rental::Operation::'+target in dispatch
 shutdown=method(rental,'void ApplicationController::shutdownSession(')
-assert shutdown.index('services_->cancel();')<shutdown.index('closeStream();')
-assert shutdown.index('disarmExitHandling();')<shutdown.index('closeStream();')
-assert 'beginFinish(' not in shutdown and 'while (' not in shutdown
+assert shutdown.index('pending_.wait_for(pollInterval)')<shutdown.index('services_->cancel();')<shutdown.index('closeStream();')
+assert shutdown.index('closeStream();')<shutdown.index('disarmExitHandling();')
+assert 'constexpr auto drainLimit = std::chrono::seconds(8);' in shutdown
+assert 'beginFinish(' not in shutdown
 joined=method(playback,'bool ApplicationController::completePlayerInspection(')
 assert 'player_.resumeVerdict(' in joined and 'startTransport(' not in joined
 coordinator=(root/'src/features/session/application/rental_session_coordinator.cpp').read_text()

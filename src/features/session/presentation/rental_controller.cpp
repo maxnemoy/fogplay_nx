@@ -21,6 +21,17 @@ void ApplicationController::disarmExitHandling() {
 void ApplicationController::shutdownSession() noexcept {
     if (shutdownDone_) return;
     shutdownDone_ = true;
+    shutdownVkPlay();
+    if (pending_.valid() && stopTaskRunning_) {
+        constexpr auto drainLimit = std::chrono::seconds(8);
+        constexpr auto pollInterval = std::chrono::milliseconds(10);
+        const auto deadline = std::chrono::steady_clock::now() + drainLimit;
+        while (pending_.wait_for(pollInterval) == std::future_status::timeout &&
+            std::chrono::steady_clock::now() < deadline) {}
+        diagnostic(pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready ?
+            "Application shutdown: admitted rental stop completed within the drain budget." :
+            "Application shutdown: rental stop drain expired; cancelling transport and retaining recovery records.");
+    }
     rentalSession_.shutdown();
     diagnostic("Application shutdown: cancelling work; unresolved recovery records retained.");
     // Do not start/retry network requests after the OS requests exit. A worker
@@ -30,8 +41,8 @@ void ApplicationController::shutdownSession() noexcept {
     cancelPlayStation();
     latency_.cancel();
     if (catalogApi_) catalogApi_->cancel();
-    disarmExitHandling();
     closeStream();
+    disarmExitHandling();
 }
 
 void ApplicationController::pauseSessionRecovery() {
@@ -55,6 +66,13 @@ fog::RentalSessionCoordinator::Admission ApplicationController::rentalAdmission(
 
 bool ApplicationController::startRental(fog::RentalSessionCoordinator::Request request, const char* reason) {
     using Rental = fog::RentalSessionCoordinator;
+    const bool launching = std::holds_alternative<Rental::MtsCreate>(request) ||
+        std::holds_alternative<Rental::PairedCreate>(request) || std::holds_alternative<Rental::Adopt>(request);
+    if (launching && vkPlayBlocksLaunch()) {
+        rentalSession_.cancelLaunch();
+        status_ = "Сначала завершите текущий запуск или сессию VK Play.";
+        return false;
+    }
     const auto plan = rentalSession_.plan(std::move(request), rentalAdmission(), std::chrono::steady_clock::now());
     if (plan.status == Rental::PlanStatus::Paused) { pauseSessionRecovery(); return false; }
     if (plan.status == Rental::PlanStatus::NeedsSignIn) {
@@ -64,17 +82,17 @@ bool ApplicationController::startRental(fog::RentalSessionCoordinator::Request r
         return false;
     }
     if (plan.status == Rental::PlanStatus::Cancelled) {
-        if (!rentalSession_.state().pending) { disarmExitHandling(); screen_ = Screen::PlayStation; status_ = uiText::Server::ConnectionCancelled; }
+        if (!rentalSession_.state().pending) { disarmExitHandling(); screen_ = selectedProvider_ == fog::ProviderId::FogHub ? Screen::Details : Screen::PlayStation; status_ = uiText::Server::ConnectionCancelled; }
         return false;
     }
     if (!plan.work) return false;
     const auto work = *plan.work;
     const bool stopping = work.operation() == Rental::Operation::SessionStop || work.operation() == Rental::Operation::CheckoutStop ||
-        work.operation() == Rental::Operation::PairedStop;
+        (work.operation() == Rental::Operation::PairedStop || work.operation() == Rental::Operation::StopExistingPaired);
     try {
         if (stopping) {
             diagnostic("Rental stop begin; reason=" + std::string(reason) + " screen=" + std::to_string(static_cast<int>(screen_)));
-            if (work.operation() == Rental::Operation::PairedStop) { screen_ = Screen::Recovery; checkoutAutoPoll_ = false; }
+            if (work.operation() == Rental::Operation::PairedStop || work.operation() == Rental::Operation::StopExistingPaired) { screen_ = Screen::Recovery; checkoutAutoPoll_ = false; }
             else screen_ = work.operation() == Rental::Operation::CheckoutStop ? Screen::Checkout : Screen::Stopping;
             status_ = checkoutStatus_ = uiText::Server::RequestingStop;
         }
@@ -84,6 +102,7 @@ bool ApplicationController::startRental(fog::RentalSessionCoordinator::Request r
             if (stopping) closeStream();
             return false;
         }
+        stopTaskRunning_ = stopping;
     } catch (...) {
         rentalSession_.dispatchFailed();
         if (!rentalSession_.state().pending) disarmExitHandling();
@@ -129,7 +148,7 @@ void ApplicationController::applyRentalEffects(const fog::RentalSessionCoordinat
         const auto& grant = *effects.start;
         if (grant.rental.provider == fog::ProviderId::FogHub) {
             if (!pairedServices_ || !pairedServices_->bindRental(grant.rental)) { beginFinish("paired-stream-binding-failed"); return; }
-            startStream(grant.rental,false,grant.computer);
+            startStream(grant.rental, true, selectedComputerId_);
         } else if (effects.operation == Rental::Operation::Adopt) startStream(grant.rental,false,grant.computer);
         else startStream(grant.rental,!selectedPlayStation_,selectedComputerId_);
         return;
@@ -138,7 +157,18 @@ void ApplicationController::applyRentalEffects(const fog::RentalSessionCoordinat
         if (!auth_.authenticated()) startProviderRestore(); else recoverSession();
         return;
     }
-    if (effects.flow == Rental::Flow::Paused) { pauseSessionRecovery(); return; }
+    if (effects.flow == Rental::Flow::Paused) {
+        pauseSessionRecovery();
+        if (effects.operation == Rental::Operation::PairedManualResolution)
+            status_ = checkoutStatus_ = "Не удалось подтвердить завершение всех аренд исходного аккаунта FogHub. Запись сохранена.";
+        return;
+    }
+    if (effects.operation == Rental::Operation::PairedManualResolution && effects.flow == Rental::Flow::ManualResolved) {
+        disarmExitHandling();
+        loadGames();
+        status_ = "FogHub: активных аренд нет, локальная блокировка снята.";
+        return;
+    }
     if (effects.flow == Rental::Flow::LaunchCancelled) {
         disarmExitHandling(); screen_ = Screen::Sessions; status_ = uiText::Server::ConnectionNotConfirmed; return;
     }
@@ -169,7 +199,19 @@ void ApplicationController::applyRentalEffects(const fog::RentalSessionCoordinat
         checkoutAutoPoll_ = false;
         status_ = checkoutStatus_ = "FogHub: " + result.message;
         if (!state.pairedPending) {
-            disarmExitHandling(); screen_ = Screen::PlayStation;
+            disarmExitHandling();
+            screen_ = effects.operation == Rental::Operation::StopExistingPaired ? Screen::Sessions :
+                (selectedProvider_ == fog::ProviderId::FogHub && !computers_.empty() ? Screen::Details : Screen::Games);
+            if (effects.operation == Rental::Operation::StopExistingPaired && effects.error) {
+                status_ = "Не удалось подтвердить выбранную сессию FogHub. Обновите список.";
+                return;
+            }
+            if (effects.operation == Rental::Operation::StopExistingPaired && result.state == fog::PairedCheckoutState::Terminal) {
+                sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const fog::Rental& rental) {
+                    return rental.id == result.rental;
+                }), sessions_.end());
+                selection_ = sessions_.empty() ? 0 : std::min(selection_, sessions_.size() - 1);
+            }
             if (result.state == fog::PairedCheckoutState::Terminal) status_ = "FogHub: завершение аренды подтверждено.";
             offerSessionRating(result);
         } else if (effects.error) screen_ = Screen::Recovery;
@@ -224,37 +266,45 @@ void ApplicationController::pollCheckout(bool manual) {
 }
 
 void ApplicationController::createPairedSession(const fog::Computer& pc) {
+    if (vkPlayBlocksLaunch()) { status_ = "Сначала завершите текущий запуск или сессию VK Play."; return; }
     if (!rentalSession_.state().pairedSupported || !pairedServices_ || !pc.listed || !pc.launchable || !pc.hourlyPrice ||
         pc.availability != fog::Availability::Online) { status_ = uiText::Server::TariffUnconfirmedRefreshHint; return; }
     if (!pairedServices_->auth().authenticated()) {
-        loginProvider_ = fog::ProviderId::FogHub; loginReturn_ = Screen::PlayStationDetails; screen_ = Screen::Consent; return;
+        loginProvider_ = fog::ProviderId::FogHub; loginReturn_ = Screen::Details; screen_ = Screen::Consent; return;
     }
     checkStorage(); armExitHandling();
     if (!rentalSession_.beginLaunch(rentalAdmission())) { if (!rentalSession_.state().pending) disarmExitHandling(); return; }
     ratingFocusLost_ = false;
     selectedPlayStation_ = false;
     screen_ = Screen::Checkout; checkoutStatus_ = "FogHub: проверяем доступность и тариф…";
-    fog::StartRentalRequest request; request.computerId = pc.id;
+    selectedComputerId_ = pc.id;
+    recentLaunch_.prepare(selectedRecentGame_);
+    fog::StartRentalRequest request;
+    request.computerId = pc.id;
+    request.gameId = selectedGameId_;
+    request.expectedHourlyPrice = pc.hourlyPrice;
     start(Task::VerifyPairedOffer,[this,request,offered=pc]() -> TaskResult {
-        auto fresh = pairedServices_->catalog().playStationComputers();
-        const auto found = std::find_if(fresh.begin(),fresh.end(),[&request](const fog::Computer& computer) {
-            return computer.id == request.computerId;
-        });
-        if (found == fresh.end() || !found->listed || !found->launchable || found->availability != fog::Availability::Online ||
-            !fog::sameOffer(*found,offered) || (!found->hourlyPrice || !offered.hourlyPrice || found->hourlyPrice->minorUnits != offered.hourlyPrice->minorUnits || found->hourlyPrice->currency != offered.hourlyPrice->currency))
-            return ChangedOffer{std::move(fresh)};
+        auto fresh = pairedServices_->catalog().computer(request.computerId);
+        if (!fresh || fresh->id != offered.id) return ChangedOffer{};
+        if (!fresh->listed || !fresh->launchable || fresh->availability != fog::Availability::Online ||
+            !fresh->hourlyPrice || fresh->hourlyPrice->minorUnits != offered.hourlyPrice->minorUnits ||
+            fresh->hourlyPrice->currency != offered.hourlyPrice->currency)
+            return ChangedOffer{{std::move(*fresh)}};
         return VerifiedOffer{request};
     });
     return;
 }
 
 void ApplicationController::createSession() {
+    if (vkPlayBlocksLaunch()) { status_ = "Сначала завершите текущий запуск или сессию VK Play."; return; }
     const bool playStation = screen_ == Screen::PlayStationDetails;
     if (screen_ != Screen::Details && !playStation) return;
     const auto& computers = playStation ? playStationComputers_ : computers_;
     if (rentalSession_.state().pending) { screen_ = Screen::Recovery; status_ = uiText::Server::RecoveryPaused; return; }
     if (selection_ >= computers.size()) return;
     const auto& pc = computers[selection_];
+    if (pc.id.provider != selectedProvider_ || (playStation && pc.id.provider != fog::ProviderId::Mts)) return;
+    if (!playStation && !selectedGameId_.empty() && selectedGameId_.provider != pc.id.provider) return;
     if (pc.id.provider == fog::ProviderId::FogHub) { createPairedSession(pc); return; }
     if (playStation && (playStationLoadedAt_ == std::chrono::steady_clock::time_point{} ||
         std::chrono::steady_clock::now()-playStationLoadedAt_ > std::chrono::seconds(60))) {
@@ -307,10 +357,11 @@ void ApplicationController::createSession() {
 
 void ApplicationController::loadSessions() {
     if (rentalSession_.state().pending) { recoverSession(); return; }
-    loginProvider_ = fog::ProviderId::Mts;
-    if (!auth_.authenticated()) { screen_ = Screen::Consent; return; }
-    screen_ = Screen::Sessions; selection_ = 0; sessions_.clear();
-    startRental(fog::RentalSessionCoordinator::ListSessions{});
+    sessions_.clear();
+    loginProvider_ = selectedProvider_;
+    if (!activeServices().auth().authenticated()) { loginReturn_ = Screen::Sessions; screen_ = Screen::Consent; return; }
+    screen_ = Screen::Sessions; selection_ = 0;
+    startRental(fog::RentalSessionCoordinator::ListSessions{selectedProvider_});
 }
 
 void ApplicationController::recoverSession() {
@@ -324,14 +375,27 @@ void ApplicationController::recoverSession() {
 }
 
 void ApplicationController::connectSession() {
+    if (vkPlayBlocksLaunch()) { status_ = "Сначала завершите текущий запуск или сессию VK Play."; return; }
     if (selection_ >= sessions_.size() || rentalSession_.state().pending) return;
     const auto& rental = sessions_[selection_];
+    if (rental.id.provider != selectedProvider_) return;
+    if (rental.id.provider == fog::ProviderId::FogHub) {
+        if (!rental.computerId) return;
+        checkStorage();
+        armExitHandling();
+        if (!startRental(fog::RentalSessionCoordinator::StopExistingPaired{rental.id, *rental.computerId}) &&
+            !rentalSession_.state().pending) disarmExitHandling();
+        return;
+    }
     armExitHandling();
     if (!startRental(fog::RentalSessionCoordinator::Adopt{rental.id, rental.computerId.value_or(fog::EntityId{})}) &&
         !rentalSession_.state().pending) disarmExitHandling();
 }
 
 void ApplicationController::beginFinish(const char* reason) {
+    if (vkPlayOwnsStream()) {
+        stopVkPlay(); return;
+    }
     rentalSession_.request();
     player_.cancel();
     startRental(fog::RentalSessionCoordinator::Stop{}, reason);

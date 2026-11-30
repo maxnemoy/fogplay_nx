@@ -48,7 +48,7 @@ void ApplicationController::traceStreamMenu(const char* event, u64 held, u64 dow
 }
 
 void ApplicationController::observeStreamMenuInput(bool focused, u64 held, u64 down) {
-    const bool active = rentalSession_.state().pending && (screen_ == Screen::Streaming || player_.inputSink() || player_.snapshot().recovering);
+    const bool active = (rentalSession_.state().pending || vkPlayPending()) && (screen_ == Screen::Streaming || player_.inputSink() || player_.snapshot().recovering);
     if (!active && !menuObservationActive_) return;
     ++menuPolls_;
     constexpr u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
@@ -160,7 +160,7 @@ void ApplicationController::stopRumble() noexcept {
     rumble_.stop(nowMs);
 }
 
-void ApplicationController::updateRumble(PadState& pad, bool focused) {
+void ApplicationController::updateRumble(PadState& pad, bool focused, const fog::stream::Player::Snapshot& playback) {
     stream::Rumble feedback;
     const bool received = player_.inputSink() && player_.inputSink()->pollRumble(feedback);
     // Poll can wait for a callback's lock; sample time afterwards so newly
@@ -168,9 +168,9 @@ void ApplicationController::updateRumble(PadState& pad, bool focused) {
     const auto nowMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
     const bool enabled = focused && screen_ == Screen::Streaming && !rentalSession_.requested() &&
-        player_.inputSink() && player_.snapshot().ready && !player_.snapshot().disconnected &&
-        !player_.snapshot().recovering && !player_.snapshot().videoRecovering && !player_.snapshot().lossWaiting &&
-        (!fog::stage1::inputFreezeGate || !player_.snapshot().suspension.suspended()) &&
+        player_.inputSink() && playback.ready && !playback.disconnected &&
+        !playback.recovering && !playback.videoRecovering && !playback.lossWaiting &&
+        (!fog::stage1::inputFreezeGate || !playback.suspension.suspended()) &&
         streamInputGate_.gamepadAllowed(overlay_.mode() != fog::stream::OverlayMode::Closed);
     rumble_.update(pad, received ? &feedback : nullptr, enabled, nowMs);
 }
@@ -193,6 +193,7 @@ void ApplicationController::overlayAction(const fog::stream::OverlayAction& acti
     using Action = fog::stream::OverlayActionType;
     if (action.type == Action::None) return;
     if (action.type == Action::StopSession) {
+        if (vkPlayOwnsStream()) { stopVkPlay(); return; }
         // An ownership inspection can still own the serialized worker. Queue
         // stop before its result can authorize a quality transport replacement.
         rentalSession_.request();

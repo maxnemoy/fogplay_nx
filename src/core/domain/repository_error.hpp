@@ -4,7 +4,7 @@
 namespace fog {
 enum class RepositoryErrorKind {
     NotAuthenticated, Unavailable, NetworkFailure, InvalidResponse,
-    OutcomeUnknown, Unsupported, InvalidRequest, StorageFailure, ReviewRequired,
+    OutcomeUnknown, NotSubmitted, Unsupported, InvalidRequest, StorageFailure, ReviewRequired,
     ActiveRentalExists, InternalFailure
 };
 inline const char* repositoryErrorKindName(RepositoryErrorKind kind) {
@@ -14,6 +14,7 @@ inline const char* repositoryErrorKindName(RepositoryErrorKind kind) {
         case RepositoryErrorKind::NetworkFailure: return "network-failure";
         case RepositoryErrorKind::InvalidResponse: return "invalid-response";
         case RepositoryErrorKind::OutcomeUnknown: return "outcome-unknown";
+        case RepositoryErrorKind::NotSubmitted: return "not-submitted";
         case RepositoryErrorKind::Unsupported: return "unsupported";
         case RepositoryErrorKind::InvalidRequest: return "invalid-request";
         case RepositoryErrorKind::StorageFailure: return "storage-failure";

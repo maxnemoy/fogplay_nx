@@ -18,6 +18,7 @@ files=[
  ('domain/ice_telemetry.hpp','stream::telemetry::network'),
  ('domain/stream_telemetry.hpp','stream::telemetry'),
  ('application/playback_telemetry.hpp','stream::telemetry'),
+ ('domain/frame_trace.hpp','fog::media::telemetry'),
  ('domain/media_telemetry.hpp','fog::media::telemetry'),
  ('domain/rumble_telemetry.hpp','stream::telemetry::rumble'),
 ]

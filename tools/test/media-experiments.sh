@@ -24,7 +24,7 @@ for variant in "${variants[@]}"; do
     g++ "${flags[@]}" "${options[@]}" $(pkg-config --cflags sdl2 libavcodec libavutil libswscale opus) \
         src/features/streaming/infrastructure/media.cpp tests/media_experiment_tests.cpp \
         $(pkg-config --libs sdl2 libavcodec libavutil libswscale opus) \
-        -Wl,--wrap=avcodec_receive_frame,--wrap=av_hwframe_transfer_data,--wrap=SDL_CreateTexture,--wrap=SDL_DestroyTexture,--wrap=SDL_UpdateYUVTexture,--wrap=SDL_UpdateNVTexture,--wrap=SDL_RenderCopy \
+        -Wl,--wrap=avcodec_receive_frame,--wrap=av_hwframe_transfer_data,--wrap=SDL_CreateTexture,--wrap=SDL_DestroyTexture,--wrap=SDL_UpdateYUVTexture,--wrap=SDL_UpdateNVTexture,--wrap=SDL_RenderCopy,--wrap=SDL_RenderFlush \
         -o "$output/$variant"
     "$output/$variant" "$output/frame.h264"
     "$output/$variant" "$output/frame.hevc" hevc

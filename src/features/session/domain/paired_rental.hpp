@@ -65,6 +65,12 @@ public:
     PairedSubmissionCancelled() : RepositoryError(RepositoryErrorKind::InvalidRequest,
         "Rental command cancelled before dispatch") {}
 };
+class PairedSubmissionNotSubmitted final : public RepositoryError {
+public:
+    explicit PairedSubmissionNotSubmitted(RepositoryErrorKind cause)
+        : RepositoryError(cause, "Rental creation failed before dispatch") {}
+    RepositoryErrorKind cause() const noexcept { return kind(); }
+};
 enum class RentalInspectionState { Unknown, Preparing, Ready, Terminal };
 // Fresh authenticated own-history evidence. Missing rows are Unknown, never Terminal.
 // A provider must verify the exact rental ID and account before returning identity fields.

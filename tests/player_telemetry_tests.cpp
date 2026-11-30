@@ -59,6 +59,7 @@ struct ApplicationController {
     PlayerPhaseFake player_;
     RentalPhaseFake rentalSession_;
     fog::stream::InputSuspensionStats inputSuspensionStats_;
+    std::uint64_t frameTraceInstance_=0, frameTraceSequence_=0;
     bool inputFreezeWaiting_=false;
     void samplePlayStationInput(PadState&){pumpTrace.push_back("sample");}
     void logPlayStationInput(bool){pumpTrace.push_back("ps-log");assert(!player_.room);}
@@ -66,7 +67,7 @@ struct ApplicationController {
     int playerAdmission()const{return 0;}
     void applyPlayerEvents(){}
     void applyPlayerEffects(){}
-    void sendStreamInput(PadState&,u64,bool){}
+    void sendStreamInput(PadState&,u64,bool,const PlayerPhaseFake::Snapshot&){}
     void pumpStream(PadState&,u64,u64);
     fog::stream::LoopTiming loopTiming_;
     std::chrono::steady_clock::time_point loopTimingWindowAt_=std::chrono::steady_clock::now(),loopTimingLifetimeAt_=loopTimingWindowAt_;
@@ -155,6 +156,53 @@ void phaseRecords(){
     assert(text.find("gateEpisodesIncludeStartupAndTerminal=1")!=std::string::npos);
     assert(text.find("gatePreparedCauseSemantics=last-suspend-latched")!=std::string::npos);
     assert(text.find("[RunLog] deferred-format failure")==std::string::npos);
+}
+void frameTraceLog() {
+    namespace mt = fog::media::telemetry;
+    mt::FrameTraceJournal journal;
+    mt::FrameTracePoint point;
+    point.hasRtp = true;
+    point.width = 1280;
+    point.height = 720;
+    point.presentedUs = 1000000;
+    journal.presented(point);
+    point.presentedUs += 99999;
+    journal.presented(point);
+    assert(journal.snapshot().sequence == 0);
+
+    Directory directory;
+    auto& log = fogplay::diagnostics::runLog;
+    assert(log.start(directory.path));
+    fogplay::ApplicationController app;
+    fog::stream::PlayerDiagnosticSnapshot sample;
+    sample.mediaTelemetry.mediaInstance = 7;
+    // Overwrite two events before the first periodic report. A repeated
+    // metrics or terminal snapshot must not write the same event twice.
+    for (unsigned i = 0; i < 6; ++i) {
+        point.presentedUs += 100000;
+        journal.presented(point);
+    }
+    sample.mediaTelemetry.latency.frameTrace = journal.snapshot();
+    app.report(Phase::Metrics, sample);
+    assert(log.flush());
+    app.report(Phase::Metrics, sample);
+    assert(log.flush());
+    journal.breakContinuity();
+    point.presentedUs += 500000;
+    journal.presented(point);
+    assert(journal.snapshot().sequence == 6);
+    point.height = 536;
+    point.presentedUs += 16667;
+    journal.presented(point);
+    sample.mediaTelemetry.latency.frameTrace = journal.snapshot();
+    app.report(Phase::Final, sample);
+    assert(log.flush());
+    log.close();
+    const auto text = read(directory.path + "/last-run.log");
+    const auto first = text.find("mediaInstance=7 event=3 missed=2 gapUs=100000 sizeChanged=0");
+    assert(first != std::string::npos && text.find("mediaInstance=7 event=3 ", first+1) == std::string::npos);
+    assert(text.find("mediaInstance=7 event=7 missed=0 gapUs=16667 sizeChanged=1") != std::string::npos);
+    assert(log.stats().formatFailures == 0);
 }
 fog::stream::PlayerDiagnosticSnapshot maximumSnapshot(bool fh){
     fog::stream::PlayerDiagnosticSnapshot v;
@@ -626,4 +674,4 @@ void lifecycleProfiles(){
     }
 }
 }
-int main(){phaseRecords();maximumSchema();eventInvalidDeclarations();eventMaximumAndFifo();transitionEventMaximum();coincidentCycleFourRecords();ownersDieBeforeFormat();actualEventAdmission();unhealthyAdmissionIsNeverRetried();fhBurstCadenceAndJoinedDiscard();fhBurstToRealLog();controlDiscoveryRecords();finalPsUiFourRecords();controlDiscoveryScheduling();actualPumpOrder();actualTerminalPlayerGlue();actualOutputGlue();diagnosticFailuresDoNotChangeLifecycle();directShutdownKeepsJoinedEvidence();menuImageParityAndOwnerDeath();diagnosticDeadlineCrossing();lifecycleProfiles();std::cout<<"PASS actual Player typed telemetry lifecycle, immutable batch ownership, FIFO clocks, profile filters, full32 event bounds\n";}
+int main(){frameTraceLog();phaseRecords();maximumSchema();eventInvalidDeclarations();eventMaximumAndFifo();transitionEventMaximum();coincidentCycleFourRecords();ownersDieBeforeFormat();actualEventAdmission();unhealthyAdmissionIsNeverRetried();fhBurstCadenceAndJoinedDiscard();fhBurstToRealLog();controlDiscoveryRecords();finalPsUiFourRecords();controlDiscoveryScheduling();actualPumpOrder();actualTerminalPlayerGlue();actualOutputGlue();diagnosticFailuresDoNotChangeLifecycle();directShutdownKeepsJoinedEvidence();menuImageParityAndOwnerDeath();diagnosticDeadlineCrossing();lifecycleProfiles();std::cout<<"PASS actual Player typed telemetry lifecycle, immutable batch ownership, FIFO clocks, profile filters, full32 event bounds\n";}

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/diagnostics/latency_histogram.hpp"
+#include "features/streaming/domain/frame_trace.hpp"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -8,6 +9,7 @@ namespace fog::detail {
 struct VideoFrameOrigin {
     std::uint64_t firstPacketMs = 0, assembledQueueWaitUs = 0;
     bool hasQueueWait = false;
+    media::telemetry::FrameTracePoint trace{};
 };
 // Decoder-owned metadata, keyed by the PTS carried from packet to AVFrame.
 // Never attribute a delayed/reordered output to the currently submitted packet.
@@ -38,7 +40,7 @@ public:
         std::array<metrics::LatencyHistogram::Snapshot,3> stages{};
         std::uint64_t lateThresholdUs=0,lateCount=0,latePpm=0,unavailableAge=0,unavailableWait=0;
     };
-    void presented(VideoFrameOrigin origin, std::uint64_t nowUs) {
+    void presented(const VideoFrameOrigin& origin, std::uint64_t nowUs) {
         if (origin.firstPacketMs && origin.firstPacketMs <= nowUs / 1000)
             frameAge_.record(nowUs - origin.firstPacketMs * 1000, nowUs);
         else ++unavailableAge_;

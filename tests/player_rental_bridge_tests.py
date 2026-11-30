@@ -26,7 +26,7 @@ namespace uiText=fog::constants::ui;
 constexpr int AppletFocusState_InFocus=1;
 int appletGetFocusState(){return AppletFocusState_InFocus;}
 enum class Task{Generic,RentalOperation,VerifyMtsOffer,VerifyPairedOffer};
-enum class Screen{Streaming,Recovery,PlayStation,Checkout,Stopping};
+enum class Screen{Streaming,Recovery,PlayStation,Details,Checkout,Stopping};
 using TaskResult=std::variant<std::monostate,Owner::WorkerResult>;
 struct ApplicationController {
     Fixture rental;
@@ -36,8 +36,14 @@ struct ApplicationController {
     std::future<TaskResult> pending_;
     Task task_=Task::Generic;
     Screen screen_=Screen::Streaming;
-    fog::ProviderId loginProvider_=fog::ProviderId::Mts;
-    bool exitAfterStop_=false,shutdownDone_=false,checkoutAutoPoll_=false,streamPlayStation_=false;
+    fog::ProviderId selectedProvider_=fog::ProviderId::Mts, loginProvider_=fog::ProviderId::Mts;
+    bool exitAfterStop_=false,shutdownDone_=false,checkoutAutoPoll_=false,streamPlayStation_=false,stopTaskRunning_=false;
+    bool vkBlocked=false,vkOwned=false;
+    unsigned vkStops=0;
+    bool vkPlayBlocksLaunch()const{return vkBlocked;}
+    bool vkPlayOwnsStream()const{return vkOwned;}
+    void stopVkPlay(){++vkStops;}
+    void shutdownVkPlay(){}
     std::string status_,checkoutStatus_,overlayNotice_;
     struct Ui {void setPaused(bool){}void close(){}void reset(){}} artwork_,steamArtwork_,recentLaunch_,overlay_,streamInputGate_;
     std::atomic<bool> cancelled{false};
@@ -94,6 +100,20 @@ static void blockedStop(fog::ProviderId provider){
     assert(client->closes==1&&client->destroyed==1&&app.playback.media()->destroyed==1);
 }
 int main(){
+    {
+        ApplicationController app;app.vkBlocked=true;
+        assert(app.rentalSession_.beginLaunch({}));
+        assert(!app.startRental(Owner::MtsCreate{app.rental.order()}));
+        assert(!app.rentalSession_.state().pending&&!app.pending_.valid()&&app.rental.mts.creates==0);
+        assert(!app.startRental(Owner::PairedCreate{app.rental.order(fog::ProviderId::FogHub)}));
+        assert(!app.startRental(Owner::Adopt{id(fog::ProviderId::Mts,"existing"),{}}));
+        assert(!app.pending_.valid());
+    }
+    {
+        ApplicationController app;app.open(fog::ProviderId::Mts);app.vkBlocked=true;
+        app.beginFinish("stale-vk-recovery");assert(app.vkStops==0&&app.pending_.valid());app.join();app.playback.joined();
+        assert(app.rental.mts.stops==1);
+    }
     blockedStop(fog::ProviderId::Mts);blockedStop(fog::ProviderId::FogHub);
     {
         ApplicationController app;app.open(fog::ProviderId::Mts);auto client=app.playback.client();
@@ -126,6 +146,30 @@ int main(){
         app.shutdownSession();
         assert(app.cancelled&&app.rentalSession_.requested()&&app.rentalSession_.state().pending&&!app.pending_.valid());
         assert(app.rental.mts.stops==0&&client->closes==1);app.player_.shutdownAfterCancellation();
+    }
+    {
+        ApplicationController app;app.open(fog::ProviderId::FogHub);auto original=app.playback.client();
+        auto settings=app.playback.request().video;settings.bitrateMbps++;
+        assert(app.player_.changeVideo(settings,{},app.playback.now)==Player::QualityResult::Inspection);
+        const auto effect=app.player_.takeEffect();assert(effect&&std::holds_alternative<Player::InspectionNeeded>(*effect));
+        const auto needed=std::get<Player::InspectionNeeded>(*effect);
+        const auto inspections=app.rental.fh.inspections;
+        app.rental.fh.inspectionFailure=true;
+        app.rental.fh.inspectAction=[&]{if(app.rental.fh.inspections==inspections+2)app.rental.fh.inspectionFailure=false;};
+        assert(app.startRental(Owner::InspectQuality{needed.expected}));
+        app.pending_.wait();
+        assert(original->retries==0&&original->closes==0&&original->destroyed==0);
+        const auto recovered=app.join();
+        assert(recovered.resume&&recovered.resume->purpose==Owner::ResumePurpose::Quality&&
+            recovered.resume->status==Owner::ResumeStatus::Ready&&app.rental.fh.inspections==inspections+2&&
+            app.rental.fh.creates==1&&app.rental.fh.stops==0);
+        assert(app.completePlayerInspection(recovered));
+        app.playback.before();app.playback.joined();app.playback.before();
+        auto current=app.playback.client();
+        assert(app.playback.transports.calls==2&&current!=original&&current->connection.resumeOnly&&
+            current->settings.bitrateMbps==settings.bitrateMbps&&original->closes==0&&
+            app.rental.fh.creates==1&&app.rental.fh.stops==0&&!app.player_.snapshot().inspection&&
+            !app.player_.snapshot().cancelled);
     }
     for(const bool cancelPlayer:{false,true}) {
         ApplicationController app;app.open(fog::ProviderId::FogHub);

@@ -26,11 +26,15 @@ constexpr int AppletFocusState_InFocus=1;
 int appletGetFocusState(){return AppletFocusState_InFocus;}
 using TaskResult=std::variant<std::monostate,Owner::WorkerResult>;
 enum class Task{RentalOperation,VerifyMtsOffer,VerifyPairedOffer};
-enum class Screen{Streaming,Recovery,PlayStation,Checkout,Stopping};
+enum class Screen{Streaming,Recovery,PlayStation,Details,Checkout,Stopping};
 struct ApplicationController {
     Fixture fixture;
     Owner& rentalSession_;
     struct PlayerIntent { void cancel() {} } player_;
+    bool vkPlayOwnsStream()const{return false;}
+    bool vkPlayBlocksLaunch()const{return false;}
+    void stopVkPlay(){}
+    void shutdownVkPlay(){}
     static Owner& prepare(Fixture& fixture,int providerCase) {
         if(providerCase==0) fixture.run(Owner::Adopt{id(fog::ProviderId::Mts,"rental"),{}});
         if(providerCase==1) {fixture.mts.noHash=true;fixture.run(Owner::MtsCreate{fixture.order()});}
@@ -43,13 +47,13 @@ struct ApplicationController {
         fixture.fh.finishAction=[this]{apiCalled=true;};
     }
     bool exitAfterStop_=false,shutdownDone_=false,checkoutAutoPoll_=true;
-    bool exitUnlocked=false,unblock=false,failDispatch=false;
+    bool exitUnlocked=false,unblock=false,failDispatch=false,stopTaskRunning_=false;
     std::atomic<bool> apiCalled{false},closeEntered{false},closeExited{false},apiCancelled{false};
     std::mutex mutex;
     std::condition_variable condition;
     Screen screen_=Screen::Streaming;
     Task task_=Task::RentalOperation;
-    fog::ProviderId loginProvider_=fog::ProviderId::Mts;
+    fog::ProviderId selectedProvider_=fog::ProviderId::Mts, loginProvider_=fog::ProviderId::Mts;
     std::string status_,checkoutStatus_;
     std::future<TaskResult> pending_;
     struct Services {ApplicationController* owner;unsigned cancellations=0;void cancel(){++cancellations;owner->apiCancelled=true;}} servicesOwner_{this};
@@ -112,6 +116,24 @@ int main(){
         app.apiCalled=false;app.closeEntered=false;app.beginFinish("exhausted");
         assert(app.rentalSession_.paused()&&!app.checkoutAutoPoll_&&app.exitUnlocked&&app.rentalSession_.state().pending);
         assert(!app.pending_.valid()&&!app.apiCalled&&!app.closeEntered&&app.screen_==Screen::Recovery);
+    }
+    {
+        ApplicationController app(0);app.unblock=true;std::atomic<bool> allowFinish=false;
+        app.fixture.mts.finishAction=[&]{app.apiCalled=true;while(!allowFinish)std::this_thread::sleep_for(1ms);};
+        app.beginFinish("exit-drain-success");assert(app.pending_.valid()&&app.stopTaskRunning_);
+        std::thread release([&]{std::this_thread::sleep_for(50ms);allowFinish=true;});
+        app.shutdownSession();release.join();
+        assert(app.pending_.wait_for(0s)==std::future_status::ready);app.pending_.get();
+        assert(!app.fixture.disk.session.persistent&&app.servicesOwner_.cancellations==1&&app.exitUnlocked);
+    }
+    {
+        ApplicationController app(0);app.unblock=true;
+        app.fixture.mts.finishAction=[&]{app.apiCalled=true;while(!app.apiCancelled)std::this_thread::sleep_for(1ms);};
+        app.beginFinish("exit-drain-timeout");
+        const auto began=std::chrono::steady_clock::now();app.shutdownSession();
+        const auto elapsed=std::chrono::steady_clock::now()-began;
+        assert(elapsed>=8s&&elapsed<10s&&app.rentalSession_.state().pending&&app.servicesOwner_.cancellations==1);
+        assert(app.pending_.wait_for(1s)==std::future_status::ready);app.pending_.get();
     }
     {
         ApplicationController app(0);app.exitAfterStop_=true;app.unblock=true;

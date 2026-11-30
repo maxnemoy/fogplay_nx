@@ -53,14 +53,21 @@ public:
     const PairedCheckoutResult& result() const noexcept { return result_; }
     bool unresolved() const noexcept { return pending_ || invalid_; }
     PairedCheckoutResult create(const StartRentalRequest&);
-    // Exactly one fresh inspection; a pending host is never paired/charged again.
+    // Preparation performs one inspection per externally scheduled poll. Ordinary
+    // post-Ready polls make at most three local attempts for transient reads only.
+    // The attempt count is not a total wall-clock bound: existing request/history
+    // traversal timeouts still apply. A pending host is never paired/charged again.
     PairedCheckoutResult poll();
     // Same verification for an already paired stream. A temporary read-only
-    // network failure returns Preparing so the caller can retry within its budget.
+    // failure returns Preparing so the caller can retry within its budget.
     PairedCheckoutResult inspectForResume();
     // Explicit recovery/reconnect. Only a provider's distinct verified reconnect API is used.
     PairedCheckoutResult reconnect();
     PairedCheckoutResult stop();
+    PairedCheckoutResult stopExisting(const RentalId&, const EntityId& computer);
+    // Requires explicit user confirmation after inspecting the provider account.
+    bool canManuallyResolve() const noexcept;
+    PairedCheckoutResult acknowledgeManualResolution();
     // Call on the serialized worker after login/restore. Rebinds only the
     // recorded original account and verifies fresh exact history; never pairs,
     // creates, or closes. A stop intent is then handled by stop()/poll().

@@ -51,6 +51,7 @@ struct Player::Impl {
     std::deque<Event> events;
     std::exception_ptr failure;
     Time started{},lastVideo{},closeStarted{},lastPump{},lastProtocol{},lastMediaLog{},lastMetricsLog{},lastVideoEvent{},lastSlowLog{};
+    std::optional<Time> notReadySince;
     std::string lastStatus;
     std::uint64_t pumpGapUs=0,previousPumpUs=0,transportUs=0;
     std::uint64_t generation=0,videoWorkUs=0,decodeErrors=0,lastPumpWorkUs=0;
@@ -195,6 +196,7 @@ struct Player::Impl {
     }
     void resetVideo() {
         videoRecovery.reset(); lossWaiting=false; inputFreeze=false; firstPrepared=false;
+        notReadySince.reset();
         generation=videoWorkUs=decodeErrors=0; preparedGate=false;
         preparedGateCause=InputPreparedGateCause::None;preparedGateCauseAtMs=0;
     }
@@ -241,7 +243,7 @@ struct Player::Impl {
         if (client) {
             reportControls(true);
             report(PlayerDiagnosticPhase::Final);
-            if (start.rental.provider == ProviderId::FogHub) {
+            if (start.rental.provider == ProviderId::FogHub || start.rental.provider == ProviderId::VkPlay) {
                 if (!teardown.begin(client,!final)) return false;
                 closeStarted=clock();
                 event(EventKind::TeardownScheduled);
@@ -313,6 +315,7 @@ struct Player::Impl {
     }
     bool handleTransport(Admission a,Time now) {
         if (!client) return true;
+        if (client->ready()) notReadySince.reset();
         switch (client->recoveryState()) {
             case ::stream::RecoveryState::TerminalFailure: stop(StopReason::FatalTransport); return false;
             case ::stream::RecoveryState::RetryableFailure: retry(a,now,StopReason::RetryTerminal); return false;
@@ -642,7 +645,12 @@ Player::MediaTurn Player::media(Time slot) {
     try {
         auto result=m.media(slot);
         const auto now=m.clock();
-        if (!m.reconnect.recovering() && (!m.firstPrepared || !m.client->ready()) && now-m.started >= std::chrono::seconds(30))
+        if (m.client->ready()) m.notReadySince.reset();
+        else if (!m.notReadySince) m.notReadySince=now;
+        // Established RTC peers can briefly lose readiness between admission
+        // and this turn. Measure that interruption, not the age of the session.
+        const bool readinessExpired=m.firstPrepared && m.notReadySince && now-*m.notReadySince >= std::chrono::seconds(30);
+        if (!m.reconnect.recovering() && ((!m.firstPrepared && now-m.started >= std::chrono::seconds(30)) || readinessExpired))
             m.retry(m.admitted,now,StopReason::RetryTerminal);
         else if (!m.reconnect.recovering() && !m.videoRecovery.active() && now-m.lastVideo >= std::chrono::seconds(m.firstPrepared ? 10 : 30))
             m.retry(m.admitted,now,StopReason::RetryTerminal);
@@ -659,6 +667,9 @@ Player::QualityResult Player::changeVideo(video::Settings settings,Admission a,T
     auto& m=*impl_;
     const auto previous=m.start.video; m.start.video=settings;
     if (m.start.rental.empty()) return QualityResult::Saved;
+    // VK settings take effect on the next explicit launch. Never route a VK
+    // stream through FogHub's paired-rental quality reconnection workflow.
+    if (m.start.rental.provider == ProviderId::VkPlay) return QualityResult::Saved;
     if (m.start.rental.provider == ProviderId::Mts) {
         auto active=settings,old=previous; active.framesPerSecond=old.framesPerSecond=m.activeVideo.framesPerSecond;
         if (active == old) return QualityResult::Saved;

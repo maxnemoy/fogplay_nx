@@ -25,6 +25,43 @@ static void launchAndUnknownOutcome() {
     assert(!f.owner->beginLaunch({}) && !f.owner->manualRetry());
     assert(!f.owner->plan(Owner::MtsCreate{f.order()}, {}, f.now).work);
 }
+static void manualFogHubResolution() {
+    Fixture f;
+    f.fh.unknownCreate = true;
+    f.run(Owner::PairedCreate{f.order(ProviderId::FogHub)});
+    f.reset();
+    assert(f.owner->state().pairedManualResolution && f.disk.paired.pending);
+    f.fh.active = {{id(ProviderId::FogHub,"active"),"pc",id(ProviderId::FogHub,"computer")}};
+    auto denied = f.run(Owner::ManualResolution{});
+    assert(denied.flow == Owner::Flow::Paused && f.disk.paired.pending);
+    f.fh.active.clear();
+    f.disk.failPairedClear = true;
+    denied = f.run(Owner::ManualResolution{});
+    assert(denied.flow == Owner::Flow::Paused && f.owner->state().pending);
+    f.disk.failPairedClear = false;
+    const auto done = f.run(Owner::ManualResolution{});
+    assert(done.flow == Owner::Flow::ManualResolved && !f.owner->state().pending && !f.owner->paused());
+    assert(f.fh.creates == 1 && f.fh.stops == 0 && !f.disk.paired.pending);
+    assert(f.owner->beginLaunch({}));
+}
+
+static void fogHubSessionsAreIsolated() {
+    Fixture f;
+    const auto rental = id(ProviderId::FogHub,"rental");
+    const auto computer = id(ProviderId::FogHub,"computer");
+    f.fh.active = {{rental,"FH",computer}};
+    assert(f.run(Owner::ListSessions{}).sessions.empty());
+    const auto sessions = f.run(Owner::ListSessions{ProviderId::FogHub}).sessions;
+    assert(sessions.size() == 1 && sessions.front().id == rental);
+    assert(!f.owner->plan(Owner::Adopt{rental,computer}, {}, f.now).work);
+    const auto wrong = f.run(Owner::StopExistingPaired{rental,id(ProviderId::FogHub,"wrong")});
+    assert(wrong.error && !f.owner->state().pending && f.fh.stops == 0 && f.mts.stops == 0);
+    const auto closed = f.run(Owner::StopExistingPaired{rental,computer});
+    assert(!closed.error && !closed.start && !f.owner->state().pending);
+    assert(f.owner->state().paired.state == fog::PairedCheckoutState::Terminal);
+    assert(f.fh.stops == 1 && f.mts.stops == 0 && f.fh.creates == 0 && f.pair.begins == 0);
+}
+
 static void adoptAndConfirmation() {
     Fixture f(false);
     const auto rental = id(ProviderId::Mts,"rental");
@@ -44,6 +81,11 @@ static void adoptAndConfirmation() {
     f.disk.failSessionClear = false;
     const auto confirmed = f.run(Owner::Stop{});
     assert(confirmed.flow == Owner::Flow::SessionConfirmed && !f.owner->state().pending && !f.owner->requested());
+    const auto lostAck = f.run(Owner::Adopt{rental,{}});
+    assert(lostAck.start && f.owner->state().sessionOwned);
+    f.mts.finishAcknowledged = false; f.mts.finishTerminal = false; f.mts.active.clear();
+    const auto absentAfterActive = f.run(Owner::Stop{});
+    assert(absentAfterActive.flow == Owner::Flow::SessionConfirmed && !f.owner->state().pending);
     const auto plan = f.owner->plan(Owner::Adopt{rental,{}}, {}, f.now);
     assert(plan.work);
     auto value = f.owner->execute(*plan.work);
@@ -114,6 +156,14 @@ static void pairedResumeAndHandoff() {
     assert(transport.resume && transport.resume->purpose == Owner::ResumePurpose::Transport && transport.resume->status == Owner::ResumeStatus::Ready);
     const auto quality = f.run(Owner::InspectQuality{rental});
     assert(quality.resume && quality.resume->purpose == Owner::ResumePurpose::Quality && quality.resume->status == Owner::ResumeStatus::Ready);
+    const auto inspections = f.fh.inspections;
+    f.fh.inspectionFailure = true;
+    f.fh.inspectAction = [&] { if (f.fh.inspections == inspections + 2) f.fh.inspectionFailure = false; };
+    const auto recovered = f.run(Owner::InspectQuality{rental});
+    assert(recovered.resume && recovered.resume->purpose == Owner::ResumePurpose::Quality &&
+        recovered.resume->status == Owner::ResumeStatus::Ready && f.fh.inspections == inspections + 2 &&
+        f.fh.creates == 1 && f.fh.stops == 0 && f.pair.completes == 1 && !recovered.stopRequired);
+    f.fh.inspectAction = {};
     const auto wrong = f.run(Owner::InspectTransport{id(ProviderId::FogHub,"different")});
     assert(wrong.resume && wrong.resume->status == Owner::ResumeStatus::Refused && f.fh.creates == 1 && f.pair.completes == 1);
     f.fh.inspectionFailure = true;
@@ -190,6 +240,8 @@ static void implicitStopAndExceptionalCompletion() {
     assert(!hidden.start && hidden.stopRequired && focus.owner->requested());
 }
 int main() {
+    fogHubSessionsAreIsolated();
+    manualFogHubResolution();
     launchAndUnknownOutcome(); adoptAndConfirmation(); readyAndCheckBudget(); sharedSlotAndJoinedSnapshots();
     pairedResumeAndHandoff(); pairedAtomicStopAndFailedDispatch();
     implicitStopAndExceptionalCompletion();

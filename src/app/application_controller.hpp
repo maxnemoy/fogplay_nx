@@ -5,6 +5,7 @@
 #include "features/playstation/domain/computer.hpp"
 #include "features/playstation/application/input_telemetry.hpp"
 #include "features/playstation/application/catalog_progress.hpp"
+#include "features/vkplay/presentation/vk_play_state.hpp"
 
 #include "features/catalog/domain/catalog.hpp"
 #include "features/settings/domain/controller_layout.hpp"
@@ -92,7 +93,7 @@ inline constexpr SDL_Color white{234, 238, 245, 255};
 inline constexpr SDL_Color muted{163, 178, 200, 255};
 inline constexpr SDL_Color accent{107, 216, 190, 255};
 
-enum class Screen { Profile, Games, GameDetail, Computers, Details, History, Settings, ImageSettings, ConnectionSettings, Checkout, ManualResolution, Consent, Auth, Sessions, ConnectConsent, Streaming, StopConfirm, Stopping, Recovery, Genres, PlayStation, PlayStationDetails, SessionRating, RumbleSettings, ControllerSettings };
+enum class Screen { Profile, Games, GameDetail, Computers, Details, History, Settings, ImageSettings, ConnectionSettings, Checkout, ManualResolution, Consent, Auth, Sessions, ConnectConsent, Streaming, StopConfirm, Stopping, Recovery, Genres, PlayStation, PlayStationDetails, SessionRating, RumbleSettings, ControllerSettings, VkPlay, VkPlayDetail, VkPlayAuth, VkPlayQueue, VkPlayRecovery, VkPlayLogout };
 enum class Task { Games, GameDetail, Computers, History, Create, CheckoutPoll, CheckoutStop, ManualResolution, Phone, Captcha, Otp, Profile, Sessions, Finish, Recovery, RestoreAuth, PlayStation, PairedCreate, PairedPoll, PairedStop, ProviderProfile, ProviderForget, SessionRatingLoad, SessionRatingSubmit, VerifyMtsOffer, VerifyPairedOffer, RentalOperation };
 
 struct RestoredProviders {
@@ -116,11 +117,19 @@ public:
     void run();
 private:
     Services* providerServices(fog::ProviderId id) const;
+    Services& activeServices() const;
+    void toggleGameProvider();
+    Screen credentialRetryScreen() const { return loginReturn_ == Screen::Profile ? Screen::Profile : Screen::Consent; }
     fog::AuthRepository& loginAuth();
     fog::AccountRepository& loginAccount();
     void openProfile();
     void refreshProfile();
-    RestoredProviders restoreProviders(fog::RentalSessionCoordinator::AuthScope scope);
+    void inputProfile(u64 keys);
+    void clearPrivateProviderData(fog::ProviderId provider);
+    void clearExpiredProviderData();
+    void saveProviderProfile(fog::ProviderId provider, fog::UserProfile profile);
+    void cancelSignIn();
+    RestoredProviders restoreProviders(fog::RentalSessionCoordinator::AuthScope scope, fog::ProviderId selected);
     void startProviderRestore();
     bool openSessionRating(std::optional<fog::RentalId> rental = std::nullopt);
     bool offerSessionRating(const fog::RentalSessionCoordinator::PairedView& result);
@@ -130,6 +139,10 @@ private:
     void inputSessionRating(u64 keys);
     void drawSessionRating();
     bool pairedPending() const { return rentalSession_.state().pairedPending; }
+    bool canManuallyResolveRental() const {
+        const auto& state = rentalSession_.state();
+        return state.pairedManualResolution || (!state.pairedPending && state.checkoutPending);
+    }
     void armExitHandling();
     void disarmExitHandling();
     std::string playbackTimings(bool takeLogTiming = false) const;
@@ -144,7 +157,7 @@ private:
     std::optional<fog::playstation::telemetry::Snapshot> pendingFinalPsTelemetry_;
     void closeStream() noexcept;
     void stopRumble() noexcept;
-    void updateRumble(PadState& pad, bool focused);
+    void updateRumble(PadState& pad, bool focused, const fog::stream::Player::Snapshot& playback);
     void samplePlayStationInput(PadState& pad);
     void logPlayStationInput(bool final);
     void dispatchPlayStationInput(bool allowed);
@@ -189,7 +202,7 @@ private:
     void rememberDecodedGame() noexcept;
     void beginFinish(const char* reason = "rental-guard");
     void pumpStream(PadState& pad, u64 held, u64 down);
-    void sendStreamInput(PadState& pad, u64 held, bool overlayHandled);
+    void sendStreamInput(PadState& pad, u64 held, bool overlayHandled, const fog::stream::Player::Snapshot& playback);
     SDL_Rect videoRect() const;
     bool sendRemote(const fog::remote::Input& command);
     void releaseMouse() noexcept;
@@ -219,7 +232,7 @@ private:
     void overlayAction(const fog::stream::OverlayAction& action);
     bool handleStreamOverlay(PadState& pad, u64 held, u64 down);
     void updateMouse(PadState& pad,u64 held,u64 down,const HidTouchScreenState& touch);
-    void drawStreamOverlay();
+    void drawStreamOverlay(const fog::stream::Player::Snapshot& playback);
     void text(const std::string& value, int x, int y, SDL_Color color = white, int width = 1190, bool title = false);
     void box(int x, int y, int w, int h, SDL_Color color);
     bool start(Task kind, std::function<TaskResult()> work);
@@ -233,6 +246,26 @@ private:
     void loadPlayStation();
     void pollPlayStation();
     void cancelPlayStation();
+    bool vkPlayScreen() const;
+    bool vkPlayPending() const { return vkPlay_ && vkPlay_->pending(); }
+    bool vkPlayOwnsStream() const { return vkPlay_ && vkPlay_->streaming; }
+    bool vkPlayBlocksLaunch() const {
+        return vkPlay_ && (vkPlay_->streaming || (vkPlay_->launchIntent && !vkPlay_->stopAttempted));
+    }
+    bool vkPlayPreventsExit() const {
+        return vkPlay_ && (vkPlay_->streaming || (vkPlay_->launchIntent && !vkPlay_->stopAttempted) ||
+            (vkPlay_->work.valid() && vkPlay_->pending()));
+    }
+    void openVkPlay();
+    void loadVkCatalog(int page = 1);
+    void loginVkPlay();
+    void launchVkPlay();
+    void startVkWork(VkOperation, std::function<void(fog::vkplay::Api&, VkResult&)>);
+    void pollVkPlay();
+    void inputVkPlay(u64 keys);
+    void drawVkPlay();
+    void stopVkPlay();
+    void shutdownVkPlay() noexcept;
     void setCaptcha(const fog::AuthResult& response);
     void poll();
     void beginLogin();
@@ -249,6 +282,7 @@ private:
     SDL_Texture* cover(const fog::Game& game);
     void draw();
     Runtime& rt_;
+    std::unique_ptr<VkPlayState> vkPlay_;
     std::unique_ptr<Services> services_;
     fog::AuthRepository& auth_;
     fog::AccountRepository& account_;
@@ -257,7 +291,9 @@ private:
     Services* pairedServices_ = nullptr;
     fog::rating::Presentation rating_;
     bool ratingFocusLost_ = false;
+    fog::ProviderId selectedProvider_ = fog::ProviderId::Mts;
     fog::ProviderId loginProvider_ = fog::ProviderId::Mts;
+    Screen ratingReturn_ = Screen::Games;
     std::optional<fog::UserProfile> mtsProfile_, foghubProfile_;
     fog::Catalog catalog_;
     fog::LatencyService latency_;
@@ -297,13 +333,13 @@ private:
     std::vector<fog::Computer> playStationComputers_;
     std::future<std::vector<fog::Computer>> playStationPending_;
     std::shared_ptr<fog::CatalogRepository> playStationRepository_;
-    std::shared_ptr<fog::CatalogRepository> featuredRepository_;
     std::shared_ptr<fog::PlayStationCatalogProgressChannel> playStationUpdates_;
     std::string playStationError_;
     std::chrono::steady_clock::time_point playStationLoadedAt_{};
     std::size_t automaticSelection_ = 1;
     bool ownSteam_ = false, sidebar_ = false, checkoutAutoPoll_ = false;
     bool authSaveFailed_ = false;
+    std::string gameProviderSaveStatus_;
     int nav_ = 1;
     Screen loginReturn_ = Screen::Games;
     std::chrono::steady_clock::time_point checkoutAt_{};
@@ -319,6 +355,7 @@ private:
     fog::settings::DeferredSettings settingsSaves_;
     fog::stream::StreamInputGate streamInputGate_;
     fog::stream::InputSuspensionStats inputSuspensionStats_;
+    std::uint64_t frameTraceInstance_=0, frameTraceSequence_=0;
     bool inputFreezeWaiting_ = false;
     // Main-thread diagnostics. Only the menu chord is observed; remote input/text is excluded.
     std::uint64_t menuPolls_ = 0, menuHandlers_ = 0, menuTransitions_ = 0;
@@ -343,6 +380,7 @@ private:
     unsigned sessionSequence_ = 0;
     std::vector<fog::Rental> sessions_;
     bool exitLocked_ = false, exitAfterStop_ = false, shutdownDone_ = false;
+    bool stopTaskRunning_ = false;
     std::future<TaskResult> pending_;
     Task task_ = Task::RestoreAuth;
     Screen screen_ = Screen::Games;

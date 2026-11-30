@@ -27,10 +27,14 @@ public:
     bool update(const RecentGame& game);
     bool save();
     const std::vector<RecentGame>& items() const { return items_; }
+    const std::vector<RecentGame>& items(ProviderId provider) const {
+        return provider == ProviderId::FogHub ? foghub_ : mts_;
+    }
     const std::string& error() const { return error_; }
 private:
     std::string path_, error_;
-    std::vector<RecentGame> items_;
+    void replaceItems(std::vector<RecentGame> items);
+    std::vector<RecentGame> items_, mts_, foghub_;
 };
 // A catalog click is only metadata selection. A record becomes eligible after
 // that new rental starts AND produces its first decoded frame. Reconnecting an

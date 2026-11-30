@@ -19,6 +19,8 @@ extern "C" {
 #include <vector>
 #include <chrono>
 #include <thread>
+#include <mutex>
+#include <optional>
 
 using Bytes = std::vector<unsigned char>;
 using Units = std::vector<Bytes>;
@@ -282,6 +284,129 @@ static void presentationLatency(SDL_Renderer* renderer, const Units& units) {
     check(latencyValue(media, "frameAge{samples=") == 2, "retained reset texture recorded new age");
     std::cout << "PASS presentation latency: actual coalesced AU, upload/draw/completed-present boundary, redraw/failure/reset exclusions, missing decoder PTS\n";
 }
+static stream::Packet tracedPacket(const Bytes& bytes, std::uint32_t timestamp,
+    std::int64_t firstSequence, std::uint64_t assembledOrdinal) {
+    stream::Packet packet;
+    const auto* data = reinterpret_cast<const std::byte*>(bytes.data());
+    packet.data.assign(data, data + bytes.size());
+    packet.timestamp = timestamp;
+    packet.firstSequence = firstSequence;
+    packet.lastSequence = firstSequence + 4;
+    packet.enqueueMs = fog::metrics::steadyNowUs() / 1000;
+    packet.firstPacketMs = packet.enqueueMs - 5;
+    packet.lastPacketMs = packet.enqueueMs - 1;
+    packet.assembledMs = packet.enqueueMs;
+    packet.assembledOrdinal = assembledOrdinal;
+    return packet;
+}
+
+static void tracedPresentation(SDL_Renderer* renderer, const Units& before, const Units& after) {
+    class Source final : public stream::CompressedMediaSource {
+    public:
+        void push(const stream::Packet& value) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            packet_ = value;
+            mediaSignals()->video.notify();
+        }
+        bool pollVideo(stream::Packet& packet) override {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!packet_) return false;
+            packet = std::move(*packet_);
+            packet_.reset();
+            return true;
+        }
+        bool pollAudio(stream::Packet&) override { return false; }
+        stream::VideoCodec selectedVideoCodec() const override { return stream::VideoCodec::H264; }
+    private:
+        std::mutex mutex_;
+        std::optional<stream::Packet> packet_;
+    } source;
+    fog::Media media(renderer, stream::VideoCodec::H264, true);
+    media.startWorkers(source, 60);
+    const auto waitForUpload = [&media] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!media.preparePresentation()) {
+            check(std::chrono::steady_clock::now() < deadline, "traced frame upload missing");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+
+    const auto first = tracedPacket(before.front(), 0, 760, 101);
+    source.push(first);
+    waitForUpload();
+    check(media.draw(), "first traced frame draw missing");
+    media.present();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(320));
+    const auto second = tracedPacket(after.front(), 28800, 765, 102);
+    source.push(second);
+    waitForUpload();
+    check(media.draw(), "second traced frame draw missing");
+    check(media.captureTelemetry().latency.frameTrace.sequence == 0,
+        "trace was recorded before SDL present");
+    media.present();
+
+    const auto journal = media.captureTelemetry().latency.frameTrace;
+    check(journal.sequence == 1, "missing trace for the gap across the size change");
+    const auto& event = journal.events.front();
+    check(event.current.presentedUs - event.previous.presentedUs >= 320000,
+        "trace endpoints did not capture the actual presentation gap");
+    check(event.previous.width == 640 && event.previous.height == 360 &&
+          event.current.width == 640 && event.current.height == 480,
+        "trace did not retain each frame's actual decoded size");
+    auto checkPoint = [](const stream::Packet& input, const auto& output, std::uint64_t ordinal) {
+        check(output.hasRtp && output.rtpTimestamp == input.timestamp &&
+              output.firstSequence == input.firstSequence && output.lastSequence == input.lastSequence &&
+              output.assembledOrdinal == input.assembledOrdinal && output.decodedOrdinal == ordinal &&
+              output.firstPacketMs == input.firstPacketMs && output.lastPacketMs == input.lastPacketMs &&
+              output.assembledMs == input.assembledMs,
+            "trace lost the original RTP packet and assembly data");
+        check(output.assembledMs * 1000 <= output.decodeStartUs &&
+              output.decodeStartUs <= output.decodedUs && output.decodedUs <= output.readyUs &&
+              output.readyUs <= output.uploadedUs && output.uploadedUs <= output.presentedUs,
+            "trace stage times were missing or out of order");
+    };
+    checkPoint(first, event.previous, 1);
+    checkPoint(second, event.current, 2);
+    check(event.previous.decoderGeneration != 0 &&
+          event.previous.decoderGeneration == event.current.decoderGeneration,
+        "resolution change without a decoder reset changed its generation");
+    check(media.draw(), "retained traced frame draw missing");
+    media.present();
+    check(media.captureTelemetry().latency.frameTrace.sequence == 1,
+        "retained texture redraw created an extra trace event");
+    media.resetVideoDecoder();
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const auto third = tracedPacket(after.front(), 39600, 770, 103);
+    source.push(third);
+    waitForUpload();
+    check(media.draw(), "recovered traced frame draw missing");
+    media.present();
+    const auto afterReset = media.captureTelemetry().latency.frameTrace;
+    check(afterReset.sequence == 2, "decoder reset discarded the preceding displayed frame");
+    const auto& resetEvent = afterReset.events[1];
+    checkPoint(second, resetEvent.previous, 2);
+    checkPoint(third, resetEvent.current, 3);
+    check(resetEvent.previous.decoderGeneration + 1 == resetEvent.current.decoderGeneration &&
+          resetEvent.previous.height == resetEvent.current.height &&
+          resetEvent.current.presentedUs - resetEvent.previous.presentedUs >= 120000,
+        "trace did not identify the decoder reset independently of a size change");
+
+    media.stopWorkers();
+    const auto final = media.retainedTelemetry();
+    check(final && final->latency.frameTrace.sequence == 2,
+        "media stop lost the undrained frame trace");
+    media.startWorkers(source, 60);
+    const auto restarted = tracedPacket(before.front(), 0, 390, 1);
+    source.push(restarted);
+    waitForUpload();
+    check(media.draw(), "new stream traced frame draw missing");
+    media.present();
+    check(media.captureTelemetry().latency.frameTrace.sequence == 2,
+        "new stream was compared to the previous stream's final frame");
+    std::cout << "PASS worker frame trace: RTP-to-present times, 320ms gap, size change, decoder reset and new-stream anchor\n";
+}
+
 static void reorderedPresentationLatency(SDL_Renderer* renderer, const Units& units) {
     fog::Media media(renderer, stream::VideoCodec::H264, true);
     const auto nowMs = fog::metrics::steadyNowUs() / 1000;
@@ -620,6 +745,7 @@ int main(int argc, char** argv) {
         test(renderer, units, load(argv[2]));
         presentationCounts(renderer, units);
         presentationLatency(renderer, units);
+        tracedPresentation(renderer, units, load(argv[2]));
         reorderedPresentationLatency(renderer, load(argv[4]));
         pacedPresentation(renderer, units);
         refreshSlotPresentation(renderer, units);

@@ -67,6 +67,25 @@ static void startAndMilestones() {
     assert(failed.owner.start(failed.request(),{})==Player::StartResult::StopRequired&&!failed.media()->progress.workers);
     assert(client->destroyed==0&&client->closes==0);failed.owner.closeAfterStopDispatch();assert(client->closes==1);
 }
+static void vkCloseDoesNotBlockUi() {
+    Fixture f;
+    auto state = std::make_shared<ClientState>();
+    Blocker blocker;
+    state->closeAction = [&] { blocker.block(); };
+    f.transports.next.push_back(state);
+    assert(f.owner.start(f.request(ProviderId::VkPlay), {}) == Player::StartResult::Started);
+    f.owner.cancel();
+    f.trace.add("rental-stop-dispatch");
+    f.owner.closeAfterStopDispatch();
+    assert(blocker.wait());
+    assert(f.owner.snapshot().teardown && !f.owner.snapshot().ownsRental);
+    assert(!f.owner.inputSink() && !f.owner.presentation());
+    f.owner.observe(f.now);
+    assert(f.owner.snapshot().teardown && state->destroyed == 0);
+    blocker.release();
+    f.joined();
+    assert(state->closes == 1 && state->destroyed == 1);
+}
 static void retainedRetryAndAdmission() {
     Fixture f;assert(f.owner.start(f.request(),{})==Player::StartResult::Started);
     f.frame();f.turn();auto original=f.client();
@@ -88,6 +107,72 @@ static void retainedRetryAndAdmission() {
     assert(!refused.owner.snapshot().progress.workers);
     refused.owner.closeAfterStopDispatch();assert(held->closes==1&&held->destroyed==1);
 }
+
+static void establishedReadinessGrace() {
+    for (const auto provider : {ProviderId::Mts, ProviderId::FogHub, ProviderId::VkPlay}) {
+        Fixture f;
+        assert(f.owner.start(f.request(provider), {}) == Player::StartResult::Started);
+        f.frame(); f.media()->pending = true; f.turn();
+        auto original = f.client();
+        f.now += 31s;
+        assert(f.before().media);
+        // The RTC callback can arrive after admission and before media().
+        original->ready = false;
+        original->disconnected = true;
+        f.frame(); f.media()->pending = true;
+        assert(f.owner.media(f.now).prepared);
+        assert(original->retries == 0 && !f.owner.snapshot().teardown);
+        assert(!f.owner.takeEffect());
+        f.before();
+        assert(f.owner.snapshot().recovering && original->retries == 0);
+        f.now += 4s;
+        f.frame(); f.media()->pending = true; f.turn();
+        assert(original->retries == 0 && !f.owner.takeEffect());
+        original->ready = true;
+        original->disconnected = false;
+        f.frame(); f.media()->pending = true; f.turn();
+        assert(!f.owner.snapshot().recovering && f.transports.calls == 1);
+        assert(original->starts == 1 && original->closes == 0);
+        f.owner.closeResolvedRental(); f.joined();
+    }
+    Fixture stalled;
+    stalled.owner.start(stalled.request(), {});
+    stalled.frame(); stalled.turn();
+    auto original = stalled.client();
+    stalled.now += 31s;
+    stalled.before();
+    original->ready = false;
+    stalled.frame(); stalled.owner.media(stalled.now);
+    for (unsigned seconds = 1; seconds < 30; ++seconds) {
+        stalled.now += 1s;
+        stalled.frame(); stalled.turn();
+        assert(original->retries == 0);
+    }
+    stalled.now += 1s;
+    stalled.frame(); stalled.turn();
+    assert(original->retries == 1);
+
+    Fixture disconnected;
+    disconnected.owner.start(disconnected.request(), {});
+    disconnected.frame(); disconnected.turn();
+    disconnected.now += 31s;
+    disconnected.before();
+    disconnected.client()->ready = false;
+    disconnected.client()->disconnected = true;
+    disconnected.frame(); disconnected.owner.media(disconnected.now);
+    disconnected.before();
+    disconnected.now += 5s;
+    disconnected.before();
+    assert(disconnected.client()->retries == 1);
+
+    Fixture noFrames;
+    noFrames.owner.start(noFrames.request(), {});
+    noFrames.frame(); noFrames.turn();
+    noFrames.now += 10s;
+    noFrames.turn();
+    assert(noFrames.client()->retries == 1);
+}
+
 static Player::InspectionNeeded beginFhRecovery(Fixture& f) {
     f.owner.start(f.request(ProviderId::FogHub),{});f.client()->error="retryable";f.client()->retryable=true;
     f.before();f.joined();f.now+=2s;assert(!f.before().media);return inspection(f,Player::Purpose::Transport);
@@ -278,6 +363,6 @@ static void inputGateEpisodes() {
     assert(f.owner.snapshot().inputGate.blockedMs==closed.blockedMs);
 }
 int main() {
-    startAndMilestones();retainedRetryAndAdmission();fogHubRecovery();qualityCoalescing();mediaGenerationAndBudgets();errorsAndDeadlines();immutableDiagnostics();inputGateEpisodes();
+    startAndMilestones();vkCloseDoesNotBlockUi();retainedRetryAndAdmission();establishedReadinessGrace();fogHubRecovery();qualityCoalescing();mediaGenerationAndBudgets();errorsAndDeadlines();immutableDiagnostics();inputGateEpisodes();
     std::cout<<"PASS actual Player owner: private clients/media, single reaper, both-provider lifecycle/recovery, post-input verdicts, worker/sync generations, bounded media, distinct prepared/presented, deadlines/errors\n";
 }
